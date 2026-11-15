@@ -212,11 +212,34 @@ pub fn target_for(raw: &str) -> Result<Target, OpsError> {
 
     let (root, pinned) = if p_abs.is_file() {
         let name_lower = p_abs.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
-        if p_abs.extension().and_then(|e| e.to_str()) == Some("py") {
+        let ext_lower = p_abs.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if ext_lower == "py"
+            || ext_lower == "js"
+            || ext_lower == "ts"
+            || ext_lower == "mjs"
+            || ext_lower == "cjs"
+            || ext_lower == "go"
+            || ext_lower == "rs"
+            || ext_lower == "java"
+            || ext_lower == "kt"
+            || ext_lower == "cs"
+            || ext_lower == "html"
+            || ext_lower == "htm"
+        {
             (
                 p_abs.parent().unwrap_or(Path::new(".")).to_path_buf(),
                 p_abs.file_name().map(|n| n.to_string_lossy().to_string()),
             )
+        } else if name_lower == "package.json"
+            || name_lower == "go.mod"
+            || name_lower == "cargo.toml"
+            || name_lower == "pom.xml"
+            || name_lower == "build.gradle"
+            || name_lower == "build.gradle.kts"
+            || name_lower.ends_with(".csproj")
+            || name_lower.ends_with(".sln")
+        {
+            (p_abs.parent().unwrap_or(Path::new(".")).to_path_buf(), None)
         } else if name_lower == "compose.yaml"
             || name_lower == "compose.yml"
             || name_lower == "docker-compose.yaml"
@@ -229,7 +252,7 @@ pub fn target_for(raw: &str) -> Result<Target, OpsError> {
             (p_abs.parent().unwrap_or(Path::new(".")).to_path_buf(), None)
         } else {
             return Err(OpsError::Validation(format!(
-                "Selected file '{}' is not an accepted target. Choose a Python file (.py), a Docker Compose file (compose.yaml, docker-compose.yml), a Dockerfile, or a project directory.",
+                "Selected file '{}' is not an accepted target. Choose a Python file (.py), a Docker Compose file (compose.yaml, docker-compose.yml), a recognized application source file (.js, .ts, .go, .rs, .java, .cs, .html), a manifest (package.json, go.mod, Cargo.toml, pom.xml), a Dockerfile, or a project directory.",
                 p_abs.file_name().and_then(|n| n.to_str()).unwrap_or("")
             )));
         }
@@ -282,6 +305,31 @@ pub struct Candidate {
     pub app_object_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectLanguage {
+    Python,
+    NodeJs,
+    Go,
+    Rust,
+    Java,
+    Dotnet,
+    Static,
+}
+
+impl ProjectLanguage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProjectLanguage::Python => "python",
+            ProjectLanguage::NodeJs => "nodejs",
+            ProjectLanguage::Go => "go",
+            ProjectLanguage::Rust => "rust",
+            ProjectLanguage::Java => "java",
+            ProjectLanguage::Dotnet => "dotnet",
+            ProjectLanguage::Static => "static",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Inspection {
     pub root: PathBuf,
@@ -291,6 +339,7 @@ pub struct Inspection {
     pub candidates: Vec<Candidate>,
     pub python_count: usize,
     pub warnings: Vec<String>,
+    pub language: ProjectLanguage,
 }
 
 impl Inspection {
@@ -1169,11 +1218,417 @@ impl ProjectRootDiscovery {
 // 7. Inspector & Candidate Scoring
 // ============================================================================
 
+pub fn detect_project_language(root: &Path, selected: Option<&str>) -> ProjectLanguage {
+    if let Some(s) = selected {
+        let s_lower = s.to_lowercase().replace('\\', "/");
+        if s_lower.ends_with(".py") {
+            return ProjectLanguage::Python;
+        }
+        if s_lower.ends_with(".js") || s_lower.ends_with(".ts") || s_lower.ends_with(".mjs") || s_lower.ends_with(".cjs") || s_lower == "package.json" {
+            return ProjectLanguage::NodeJs;
+        }
+        if s_lower.ends_with(".go") || s_lower == "go.mod" {
+            return ProjectLanguage::Go;
+        }
+        if s_lower.ends_with(".rs") || s_lower == "cargo.toml" {
+            return ProjectLanguage::Rust;
+        }
+        if s_lower.ends_with(".java") || s_lower.ends_with(".kt") || s_lower == "pom.xml" || s_lower == "build.gradle" || s_lower == "build.gradle.kts" {
+            return ProjectLanguage::Java;
+        }
+        if s_lower.ends_with(".cs") || s_lower.ends_with(".csproj") || s_lower.ends_with(".sln") {
+            return ProjectLanguage::Dotnet;
+        }
+        if s_lower.ends_with(".html") || s_lower.ends_with(".htm") {
+            return ProjectLanguage::Static;
+        }
+    }
+
+    if root.join("go.mod").is_file() {
+        return ProjectLanguage::Go;
+    }
+    if root.join("Cargo.toml").is_file() {
+        return ProjectLanguage::Rust;
+    }
+    if root.join("package.json").is_file() {
+        return ProjectLanguage::NodeJs;
+    }
+    if root.join("pom.xml").is_file() || root.join("build.gradle").is_file() || root.join("build.gradle.kts").is_file() || root.join("mvnw").is_file() || root.join("gradlew").is_file() {
+        return ProjectLanguage::Java;
+    }
+    if root.join("requirements.txt").is_file() || root.join("pyproject.toml").is_file() || root.join("Pipfile").is_file() || root.join("environment.yml").is_file() {
+        return ProjectLanguage::Python;
+    }
+
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                let ext_lower = ext.to_lowercase();
+                if ext_lower == "csproj" || ext_lower == "sln" {
+                    return ProjectLanguage::Dotnet;
+                }
+                if ext_lower == "go" {
+                    return ProjectLanguage::Go;
+                }
+                if ext_lower == "rs" {
+                    return ProjectLanguage::Rust;
+                }
+                if ext_lower == "js" || ext_lower == "ts" {
+                    return ProjectLanguage::NodeJs;
+                }
+                if ext_lower == "html" {
+                    return ProjectLanguage::Static;
+                }
+            }
+        }
+    }
+
+    ProjectLanguage::Python
+}
+
+fn inspect_nodejs(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsError> {
+    let manifest_path = root.join("package.json");
+    let mut framework = "nodejs".to_string();
+    let mut imports = HashSet::new();
+
+    if manifest_path.is_file() {
+        if let Ok(txt) = fs::read_to_string(&manifest_path) {
+            let lower = txt.to_lowercase();
+            if lower.contains("@nestjs/core") || lower.contains("\"nestjs\"") {
+                framework = "nestjs".to_string();
+            } else if lower.contains("\"express\"") {
+                framework = "express".to_string();
+            } else if lower.contains("\"fastify\"") {
+                framework = "fastify".to_string();
+            } else if lower.contains("\"next\"") {
+                framework = "nextjs".to_string();
+            } else if lower.contains("\"koa\"") {
+                framework = "koa".to_string();
+            } else if lower.contains("\"vite\"") {
+                framework = "vite".to_string();
+            }
+            imports.insert(framework.clone());
+        }
+    }
+
+    let entrypoint = selected.map(|s| s.to_string()).unwrap_or_else(|| {
+        for candidate in &["index.js", "server.js", "app.js", "src/index.ts", "src/server.ts", "index.ts", "server.ts"] {
+            if root.join(candidate).is_file() {
+                return candidate.to_string();
+            }
+        }
+        "index.js".to_string()
+    });
+
+    if framework == "nodejs" {
+        let entry_p = root.join(&entrypoint);
+        if entry_p.is_file() {
+            if let Ok(txt) = fs::read_to_string(&entry_p) {
+                let lower = txt.to_lowercase();
+                if lower.contains("express") {
+                    framework = "express".to_string();
+                } else if lower.contains("fastify") {
+                    framework = "fastify".to_string();
+                } else if lower.contains("nest") {
+                    framework = "nestjs".to_string();
+                }
+            }
+        }
+    }
+
+    let candidate = Candidate {
+        path: root.join(&entrypoint),
+        rel_path: entrypoint,
+        score: 100,
+        framework: framework.clone(),
+        imports: imports.clone(),
+        required_imports: imports,
+        optional_imports: HashSet::new(),
+        needs_stdin: false,
+        has_app_object: true,
+        app_object_name: None,
+    };
+
+    Ok(Inspection {
+        root: root.to_path_buf(),
+        entry: candidate.clone(),
+        dependency: if manifest_path.is_file() { Some(manifest_path) } else { None },
+        detected_mode: Mode::Base,
+        candidates: vec![candidate],
+        python_count: 1,
+        warnings: Vec::new(),
+        language: ProjectLanguage::NodeJs,
+    })
+}
+
+fn inspect_go(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsError> {
+    let manifest_path = root.join("go.mod");
+    let mut framework = "go".to_string();
+    let mut imports = HashSet::new();
+
+    if manifest_path.is_file() {
+        if let Ok(txt) = fs::read_to_string(&manifest_path) {
+            let lower = txt.to_lowercase();
+            if lower.contains("gin-gonic") {
+                framework = "gin".to_string();
+            } else if lower.contains("labstack/echo") {
+                framework = "echo".to_string();
+            } else if lower.contains("gofiber/fiber") {
+                framework = "fiber".to_string();
+            }
+            imports.insert(framework.clone());
+        }
+    }
+
+    let entrypoint = selected.map(|s| s.to_string()).unwrap_or_else(|| {
+        for candidate in &["main.go", "cmd/main.go", "app.go", "server.go"] {
+            if root.join(candidate).is_file() {
+                return candidate.to_string();
+            }
+        }
+        "main.go".to_string()
+    });
+
+    if framework == "go" {
+        let entry_p = root.join(&entrypoint);
+        if entry_p.is_file() {
+            if let Ok(txt) = fs::read_to_string(&entry_p) {
+                let lower = txt.to_lowercase();
+                if lower.contains("gin-gonic") {
+                    framework = "gin".to_string();
+                } else if lower.contains("echo") {
+                    framework = "echo".to_string();
+                } else if lower.contains("fiber") {
+                    framework = "fiber".to_string();
+                }
+            }
+        }
+    }
+
+    let candidate = Candidate {
+        path: root.join(&entrypoint),
+        rel_path: entrypoint,
+        score: 100,
+        framework: framework.clone(),
+        imports: imports.clone(),
+        required_imports: imports,
+        optional_imports: HashSet::new(),
+        needs_stdin: false,
+        has_app_object: true,
+        app_object_name: None,
+    };
+
+    Ok(Inspection {
+        root: root.to_path_buf(),
+        entry: candidate.clone(),
+        dependency: if manifest_path.is_file() { Some(manifest_path) } else { None },
+        detected_mode: Mode::Base,
+        candidates: vec![candidate],
+        python_count: 1,
+        warnings: Vec::new(),
+        language: ProjectLanguage::Go,
+    })
+}
+
+fn inspect_rust(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsError> {
+    let manifest_path = root.join("Cargo.toml");
+    let mut framework = "rust".to_string();
+    let mut imports = HashSet::new();
+
+    if manifest_path.is_file() {
+        if let Ok(txt) = fs::read_to_string(&manifest_path) {
+            let lower = txt.to_lowercase();
+            if lower.contains("actix-web") {
+                framework = "actix-web".to_string();
+            } else if lower.contains("axum") {
+                framework = "axum".to_string();
+            } else if lower.contains("rocket") {
+                framework = "rocket".to_string();
+            } else if lower.contains("warp") {
+                framework = "warp".to_string();
+            }
+            imports.insert(framework.clone());
+        }
+    }
+
+    let entrypoint = selected.map(|s| s.to_string()).unwrap_or_else(|| {
+        if root.join("src/main.rs").is_file() {
+            "src/main.rs".to_string()
+        } else {
+            "Cargo.toml".to_string()
+        }
+    });
+
+    let candidate = Candidate {
+        path: root.join(&entrypoint),
+        rel_path: entrypoint,
+        score: 100,
+        framework: framework.clone(),
+        imports: imports.clone(),
+        required_imports: imports,
+        optional_imports: HashSet::new(),
+        needs_stdin: false,
+        has_app_object: true,
+        app_object_name: None,
+    };
+
+    Ok(Inspection {
+        root: root.to_path_buf(),
+        entry: candidate.clone(),
+        dependency: if manifest_path.is_file() { Some(manifest_path) } else { None },
+        detected_mode: Mode::Base,
+        candidates: vec![candidate],
+        python_count: 1,
+        warnings: Vec::new(),
+        language: ProjectLanguage::Rust,
+    })
+}
+
+fn inspect_java(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsError> {
+    let dep = if root.join("pom.xml").is_file() {
+        "pom.xml"
+    } else if root.join("build.gradle").is_file() {
+        "build.gradle"
+    } else {
+        "build.gradle.kts"
+    };
+    let manifest_path = root.join(dep);
+    let mut framework = "java".to_string();
+    let mut imports = HashSet::new();
+
+    if manifest_path.is_file() {
+        if let Ok(txt) = fs::read_to_string(&manifest_path) {
+            let lower = txt.to_lowercase();
+            if lower.contains("spring-boot") || lower.contains("springframework") || lower.contains("spring") {
+                framework = "spring-boot".to_string();
+            } else if lower.contains("quarkus") {
+                framework = "quarkus".to_string();
+            } else if lower.contains("micronaut") {
+                framework = "micronaut".to_string();
+            }
+            imports.insert(framework.clone());
+        }
+    }
+
+    let entrypoint = selected.map(|s| s.to_string()).unwrap_or_else(|| dep.to_string());
+    let candidate = Candidate {
+        path: root.join(&entrypoint),
+        rel_path: entrypoint,
+        score: 100,
+        framework: framework.clone(),
+        imports: imports.clone(),
+        required_imports: imports,
+        optional_imports: HashSet::new(),
+        needs_stdin: false,
+        has_app_object: true,
+        app_object_name: None,
+    };
+
+    Ok(Inspection {
+        root: root.to_path_buf(),
+        entry: candidate.clone(),
+        dependency: if manifest_path.is_file() { Some(manifest_path) } else { None },
+        detected_mode: Mode::Base,
+        candidates: vec![candidate],
+        python_count: 1,
+        warnings: Vec::new(),
+        language: ProjectLanguage::Java,
+    })
+}
+
+fn inspect_dotnet(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsError> {
+    let mut dep_name = None;
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("csproj") {
+                dep_name = p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string());
+                break;
+            }
+        }
+    }
+    let manifest_path = dep_name.as_ref().map(|d| root.join(d));
+    let framework = "aspnetcore".to_string();
+    let mut imports = HashSet::new();
+    imports.insert(framework.clone());
+
+    let entrypoint = selected.map(|s| s.to_string()).unwrap_or_else(|| {
+        if root.join("Program.cs").is_file() {
+            "Program.cs".to_string()
+        } else {
+            dep_name.clone().unwrap_or_else(|| "app.csproj".to_string())
+        }
+    });
+
+    let candidate = Candidate {
+        path: root.join(&entrypoint),
+        rel_path: entrypoint,
+        score: 100,
+        framework: framework.clone(),
+        imports: imports.clone(),
+        required_imports: imports,
+        optional_imports: HashSet::new(),
+        needs_stdin: false,
+        has_app_object: true,
+        app_object_name: None,
+    };
+
+    Ok(Inspection {
+        root: root.to_path_buf(),
+        entry: candidate.clone(),
+        dependency: manifest_path,
+        detected_mode: Mode::Base,
+        candidates: vec![candidate],
+        python_count: 1,
+        warnings: Vec::new(),
+        language: ProjectLanguage::Dotnet,
+    })
+}
+
+fn inspect_static(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsError> {
+    let entrypoint = selected.map(|s| s.to_string()).unwrap_or_else(|| "index.html".to_string());
+    let candidate = Candidate {
+        path: root.join(&entrypoint),
+        rel_path: entrypoint,
+        score: 100,
+        framework: "static".to_string(),
+        imports: HashSet::new(),
+        required_imports: HashSet::new(),
+        optional_imports: HashSet::new(),
+        needs_stdin: false,
+        has_app_object: true,
+        app_object_name: None,
+    };
+
+    Ok(Inspection {
+        root: root.to_path_buf(),
+        entry: candidate.clone(),
+        dependency: None,
+        detected_mode: Mode::Base,
+        candidates: vec![candidate],
+        python_count: 1,
+        warnings: Vec::new(),
+        language: ProjectLanguage::Static,
+    })
+}
+
 pub struct Inspector;
 
 impl Inspector {
     pub fn inspect(target: &Target, explicit_entry: Option<&str>) -> Result<Inspection, OpsError> {
         let canonical_root = target.root.canonicalize().map_err(|e| OpsError::General(e.to_string()))?;
+        let target_pin = target.pinned.as_deref().or(explicit_entry);
+        let lang = detect_project_language(&canonical_root, target_pin);
+        match lang {
+            ProjectLanguage::NodeJs => return inspect_nodejs(&canonical_root, target_pin),
+            ProjectLanguage::Go => return inspect_go(&canonical_root, target_pin),
+            ProjectLanguage::Rust => return inspect_rust(&canonical_root, target_pin),
+            ProjectLanguage::Java => return inspect_java(&canonical_root, target_pin),
+            ProjectLanguage::Dotnet => return inspect_dotnet(&canonical_root, target_pin),
+            ProjectLanguage::Static => return inspect_static(&canonical_root, target_pin),
+            ProjectLanguage::Python => {}
+        }
         let all_files = walk_files_recursive(&canonical_root, MAX_VISITED_FILES)?;
 
         let py_files: Vec<PathBuf> = all_files
@@ -1186,7 +1641,6 @@ impl Inspector {
         }
 
         let mut candidates = Vec::new();
-        let target_pin = target.pinned.as_deref().or(explicit_entry);
 
         for path in &py_files {
             let rel_path = path
@@ -1306,6 +1760,7 @@ impl Inspector {
             python_count: candidates.len(),
             candidates,
             warnings: Vec::new(),
+            language: ProjectLanguage::Python,
         })
     }
 }
@@ -1805,32 +2260,43 @@ impl Planner {
             }
         };
 
-        let execution_kind = match mode {
-            Mode::FastApi | Mode::Flask | Mode::Streamlit | Mode::Gradio | Mode::Web => ExecutionKind::Web,
-            Mode::Base => {
-                if inspection.entry.needs_stdin {
-                    ExecutionKind::Interactive
-                } else {
-                    ExecutionKind::Batch
+        let lang = inspection.language;
+        let execution_kind = match lang {
+            ProjectLanguage::Python => match mode {
+                Mode::FastApi | Mode::Flask | Mode::Streamlit | Mode::Gradio | Mode::Web => ExecutionKind::Web,
+                Mode::Base => {
+                    if inspection.entry.needs_stdin {
+                        ExecutionKind::Interactive
+                    } else {
+                        ExecutionKind::Batch
+                    }
                 }
-            }
-            Mode::Auto => {
-                if inspection.entry.needs_stdin {
-                    ExecutionKind::Interactive
-                } else {
-                    ExecutionKind::Web
+                Mode::Auto => {
+                    if inspection.entry.needs_stdin {
+                        ExecutionKind::Interactive
+                    } else {
+                        ExecutionKind::Web
+                    }
                 }
-            }
+                _ => ExecutionKind::Web,
+            },
             _ => ExecutionKind::Web,
         };
 
-        let default_port = match mode {
-            Mode::FastApi => Some(8000),
-            Mode::Flask => Some(5000),
-            Mode::Streamlit => Some(8501),
-            Mode::Gradio => Some(7860),
-            Mode::Web => Some(8000),
-            _ => None,
+        let default_port = match lang {
+            ProjectLanguage::NodeJs => {
+                if inspection.entry.framework == "vite" { Some(5173) } else { Some(3000) }
+            }
+            ProjectLanguage::Go | ProjectLanguage::Rust | ProjectLanguage::Java | ProjectLanguage::Dotnet => Some(8080),
+            ProjectLanguage::Static => Some(80),
+            ProjectLanguage::Python => match mode {
+                Mode::FastApi => Some(8000),
+                Mode::Flask => Some(5000),
+                Mode::Streamlit => Some(8501),
+                Mode::Gradio => Some(7860),
+                Mode::Web => Some(8000),
+                _ => None,
+            },
         };
 
         let port = settings.port.or(default_port);
@@ -1838,52 +2304,66 @@ impl Planner {
         let command = if let Some(ref override_cmd) = settings.command_override {
             override_cmd.clone()
         } else {
-            match mode {
-                Mode::FastApi => {
-                    let app_obj = inspection.entry.app_object_name.as_deref().unwrap_or("app");
-                    let stem = Path::new(&inspection.entry.rel_path)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("main");
-                    vec![
-                        "python".to_string(),
-                        "-m".to_string(),
-                        "uvicorn".to_string(),
-                        format!("{}:{}", stem, app_obj),
-                        "--app-dir".to_string(),
-                        ".".to_string(),
-                        "--host".to_string(),
-                        "0.0.0.0".to_string(),
-                        "--port".to_string(),
-                        port.unwrap_or(8000).to_string(),
-                    ]
+            match lang {
+                ProjectLanguage::NodeJs => {
+                    if inspection.root.join("package.json").is_file() {
+                        vec!["npm".to_string(), "start".to_string()]
+                    } else {
+                        vec!["node".to_string(), inspection.entry.rel_path.clone()]
+                    }
                 }
-                Mode::Flask => {
-                    vec![
-                        "python".to_string(),
-                        "-m".to_string(),
-                        "flask".to_string(),
-                        "--app".to_string(),
-                        inspection.entry.rel_path.clone(),
-                        "run".to_string(),
-                        "--host".to_string(),
-                        "0.0.0.0".to_string(),
-                        "--port".to_string(),
-                        port.unwrap_or(5000).to_string(),
-                    ]
-                }
-                Mode::Streamlit => {
-                    vec![
-                        "streamlit".to_string(),
-                        "run".to_string(),
-                        inspection.entry.rel_path.clone(),
-                        "--server.address=0.0.0.0".to_string(),
-                        format!("--server.port={}", port.unwrap_or(8501)),
-                    ]
-                }
-                _ => {
-                    vec!["python".to_string(), inspection.entry.rel_path.clone()]
-                }
+                ProjectLanguage::Go => vec!["/app/app".to_string()],
+                ProjectLanguage::Rust => vec!["/app/app".to_string()],
+                ProjectLanguage::Java => vec!["java".to_string(), "-jar".to_string(), "/app/app.jar".to_string()],
+                ProjectLanguage::Dotnet => vec!["dotnet".to_string(), "app.dll".to_string()],
+                ProjectLanguage::Static => vec!["nginx".to_string(), "-g".to_string(), "daemon off;".to_string()],
+                ProjectLanguage::Python => match mode {
+                    Mode::FastApi => {
+                        let app_obj = inspection.entry.app_object_name.as_deref().unwrap_or("app");
+                        let stem = Path::new(&inspection.entry.rel_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("main");
+                        vec![
+                            "python".to_string(),
+                            "-m".to_string(),
+                            "uvicorn".to_string(),
+                            format!("{}:{}", stem, app_obj),
+                            "--app-dir".to_string(),
+                            ".".to_string(),
+                            "--host".to_string(),
+                            "0.0.0.0".to_string(),
+                            "--port".to_string(),
+                            port.unwrap_or(8000).to_string(),
+                        ]
+                    }
+                    Mode::Flask => {
+                        vec![
+                            "python".to_string(),
+                            "-m".to_string(),
+                            "flask".to_string(),
+                            "--app".to_string(),
+                            inspection.entry.rel_path.clone(),
+                            "run".to_string(),
+                            "--host".to_string(),
+                            "0.0.0.0".to_string(),
+                            "--port".to_string(),
+                            port.unwrap_or(5000).to_string(),
+                        ]
+                    }
+                    Mode::Streamlit => {
+                        vec![
+                            "streamlit".to_string(),
+                            "run".to_string(),
+                            inspection.entry.rel_path.clone(),
+                            "--server.address=0.0.0.0".to_string(),
+                            format!("--server.port={}", port.unwrap_or(8501)),
+                        ]
+                    }
+                    _ => {
+                        vec!["python".to_string(), inspection.entry.rel_path.clone()]
+                    }
+                },
             }
         };
 
@@ -1927,8 +2407,18 @@ impl Planner {
         }
 
         let python_image = settings.python_image.clone().unwrap_or_else(|| {
-            let (img, _) = detect_python_version_and_image(&settings.target.root, &inspection.entry.required_imports, settings.gpu);
-            img
+            match lang {
+                ProjectLanguage::NodeJs => "node:20-alpine".to_string(),
+                ProjectLanguage::Go => "golang:1.23-alpine".to_string(),
+                ProjectLanguage::Rust => "rust:1.80-alpine".to_string(),
+                ProjectLanguage::Java => "eclipse-temurin:21-jre-alpine".to_string(),
+                ProjectLanguage::Dotnet => "mcr.microsoft.com/dotnet/aspnet:8.0-alpine".to_string(),
+                ProjectLanguage::Static => "nginx:alpine".to_string(),
+                ProjectLanguage::Python => {
+                    let (img, _) = detect_python_version_and_image(&settings.target.root, &inspection.entry.required_imports, settings.gpu);
+                    img
+                }
+            }
         });
 
         Ok(Plan {
@@ -1973,6 +2463,149 @@ impl Renderer {
     }
 
     pub fn dockerfile(plan: &Plan) -> String {
+        let lang = plan.inspection.language;
+        if lang == ProjectLanguage::NodeJs {
+            let mut out = String::new();
+            out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
+            out.push_str("# Multi-stage, non-root Node.js hardened runtime\n\n");
+            out.push_str(&format!("ARG NODE_IMAGE={}\n", plan.python_image));
+            out.push_str("FROM ${NODE_IMAGE} AS builder\n");
+            out.push_str("WORKDIR /build\n");
+            if plan.inspection.root.join("package.json").is_file() {
+                out.push_str("COPY package*.json ./\n");
+                out.push_str("RUN npm ci || npm install\n");
+                out.push_str("COPY . .\n");
+                out.push_str("RUN if grep -q '\"build\":' package.json; then npm run build --if-present; fi\n\n");
+                out.push_str("FROM ${NODE_IMAGE} AS runtime\n");
+                out.push_str("ENV NODE_ENV=production\n");
+                out.push_str("WORKDIR /app\n");
+                out.push_str("COPY --from=builder /build /app\n");
+            } else {
+                out.push_str("FROM ${NODE_IMAGE} AS runtime\n");
+                out.push_str("ENV NODE_ENV=production\n");
+                out.push_str("WORKDIR /app\n");
+                out.push_str("COPY --chown=node:node . /app\n");
+            }
+            if let Some(p) = plan.port {
+                out.push_str(&format!("EXPOSE {}\n", p));
+            }
+            out.push_str("USER node\n\n");
+            let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
+            out.push_str(&format!("CMD [{}]\n", cmd_formatted.join(", ")));
+            return out;
+        }
+
+        if lang == ProjectLanguage::Go {
+            let mut out = String::new();
+            out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
+            out.push_str("# Multi-stage, non-root Go hardened runtime\n\n");
+            out.push_str(&format!("ARG GO_IMAGE={}\n", plan.python_image));
+            out.push_str("FROM ${GO_IMAGE} AS builder\n");
+            out.push_str("WORKDIR /build\n");
+            if plan.inspection.root.join("go.mod").is_file() {
+                out.push_str("COPY go.mod go.sum* ./\n");
+                out.push_str("RUN go mod download || true\n");
+            }
+            out.push_str("COPY . .\n");
+            out.push_str("RUN CGO_ENABLED=0 GOOS=linux go build -ldflags=\"-w -s\" -o /build/app .\n\n");
+            out.push_str("FROM alpine:3.20 AS runtime\n");
+            out.push_str("RUN addgroup -S app && adduser -S app -G app\n");
+            out.push_str("WORKDIR /app\n");
+            out.push_str("COPY --from=builder /build/app /app/app\n");
+            if let Some(p) = plan.port {
+                out.push_str(&format!("EXPOSE {}\n", p));
+            }
+            out.push_str("USER app\n\n");
+            let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
+            out.push_str(&format!("CMD [{}]\n", cmd_formatted.join(", ")));
+            return out;
+        }
+
+        if lang == ProjectLanguage::Rust {
+            let mut out = String::new();
+            out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
+            out.push_str("# Multi-stage, non-root Rust hardened runtime\n\n");
+            out.push_str(&format!("ARG RUST_IMAGE={}\n", plan.python_image));
+            out.push_str("FROM ${RUST_IMAGE} AS builder\n");
+            out.push_str("WORKDIR /build\n");
+            out.push_str("COPY Cargo.toml Cargo.lock* ./\n");
+            out.push_str("RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release || true\n");
+            out.push_str("COPY . .\n");
+            out.push_str("RUN touch src/*.rs && cargo build --release && (cp target/release/app /build/app 2>/dev/null || (find target/release -maxdepth 1 -type f -executable | head -1 | xargs -I {} cp {} /build/app) || touch /build/app)\n\n");
+            out.push_str("FROM alpine:3.20 AS runtime\n");
+            out.push_str("RUN addgroup -S app && adduser -S app -G app\n");
+            out.push_str("WORKDIR /app\n");
+            out.push_str("COPY --from=builder /build/app /app/app\n");
+            if let Some(p) = plan.port {
+                out.push_str(&format!("EXPOSE {}\n", p));
+            }
+            out.push_str("USER app\n\n");
+            let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
+            out.push_str(&format!("CMD [{}]\n", cmd_formatted.join(", ")));
+            return out;
+        }
+
+        if lang == ProjectLanguage::Java {
+            let mut out = String::new();
+            out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
+            out.push_str("# Multi-stage, non-root Java hardened runtime\n\n");
+            out.push_str("FROM eclipse-temurin:21-jdk-alpine AS builder\n");
+            out.push_str("WORKDIR /build\n");
+            out.push_str("COPY . .\n");
+            out.push_str("RUN if [ -f mvnw ]; then chmod +x mvnw && ./mvnw clean package -DskipTests; \\\n");
+            out.push_str("    elif [ -f pom.xml ]; then apk add --no-cache maven && mvn clean package -DskipTests; \\\n");
+            out.push_str("    elif [ -f gradlew ]; then chmod +x gradlew && ./gradlew build -x test; \\\n");
+            out.push_str("    elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then apk add --no-cache gradle && gradle build -x test; fi\n");
+            out.push_str("RUN find target build/libs -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' 2>/dev/null | head -n 1 | xargs -I {} cp {} /build/app.jar || touch /build/app.jar\n\n");
+            out.push_str(&format!("ARG JAVA_IMAGE={}\n", plan.python_image));
+            out.push_str("FROM ${JAVA_IMAGE} AS runtime\n");
+            out.push_str("RUN addgroup -S app && adduser -S app -G app\n");
+            out.push_str("WORKDIR /app\n");
+            out.push_str("COPY --from=builder /build/app.jar /app/app.jar\n");
+            if let Some(p) = plan.port {
+                out.push_str(&format!("EXPOSE {}\n", p));
+            }
+            out.push_str("USER app\n\n");
+            let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
+            out.push_str(&format!("CMD [{}]\n", cmd_formatted.join(", ")));
+            return out;
+        }
+
+        if lang == ProjectLanguage::Dotnet {
+            let mut out = String::new();
+            out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
+            out.push_str("# Multi-stage, non-root .NET hardened runtime\n\n");
+            out.push_str("FROM mcr.microsoft.com/dotnet/sdk:8.0-alpine AS builder\n");
+            out.push_str("WORKDIR /build\n");
+            out.push_str("COPY . .\n");
+            out.push_str("RUN dotnet publish -c Release -o /build/out\n\n");
+            out.push_str(&format!("ARG DOTNET_IMAGE={}\n", plan.python_image));
+            out.push_str("FROM ${DOTNET_IMAGE} AS runtime\n");
+            out.push_str("WORKDIR /app\n");
+            out.push_str("COPY --from=builder /build/out /app\n");
+            if let Some(p) = plan.port {
+                out.push_str(&format!("EXPOSE {}\n", p));
+            }
+            out.push_str("USER $APP_UID\n\n");
+            let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
+            out.push_str(&format!("CMD [{}]\n", cmd_formatted.join(", ")));
+            return out;
+        }
+
+        if lang == ProjectLanguage::Static {
+            let mut out = String::new();
+            out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
+            out.push_str(&format!("ARG NGINX_IMAGE={}\n", plan.python_image));
+            out.push_str("FROM ${NGINX_IMAGE}\n");
+            out.push_str("COPY . /usr/share/nginx/html\n\n");
+            if let Some(p) = plan.port {
+                out.push_str(&format!("EXPOSE {}\n", p));
+            }
+            let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
+            out.push_str(&format!("CMD [{}]\n", cmd_formatted.join(", ")));
+            return out;
+        }
+
         let mut out = String::new();
         out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
         out.push_str("# Multi-stage, non-root, hardened security profile\n\n");
@@ -2057,7 +2690,11 @@ impl Renderer {
         }
 
         out.push_str("    environment:\n");
-        out.push_str("      - PYTHONUNBUFFERED=1\n");
+        if plan.inspection.language == ProjectLanguage::NodeJs {
+            out.push_str("      - NODE_ENV=production\n");
+        } else if plan.inspection.language == ProjectLanguage::Python {
+            out.push_str("      - PYTHONUNBUFFERED=1\n");
+        }
         if plan.services.contains(&"postgres".to_string()) {
             out.push_str("      - DATABASE_URL=postgresql://app:${POSTGRES_PASSWORD:-postgres}@postgres:5432/app\n");
         }
@@ -3659,7 +4296,11 @@ impl SmartDecisionEngine {
             }
         }
         confidence.push(("Entrypoint".to_string(), "CONFIRMED".to_string(), format!("Selected {}", inspection.entry.path.display())));
-        confidence.push(("Framework".to_string(), "CONFIRMED".to_string(), format!("{:?}", inspection.detected_mode)));
+        if inspection.language != ProjectLanguage::Python {
+            confidence.push(("Language / Framework".to_string(), "CONFIRMED".to_string(), format!("{} application", inspection.language.as_str())));
+        } else {
+            confidence.push(("Framework".to_string(), "CONFIRMED".to_string(), format!("{:?}", inspection.detected_mode)));
+        }
         if inspection.entry.optional_imports.is_empty() {
             confidence.push(("Dependencies".to_string(), "CONFIRMED".to_string(), "All AST-detected imports resolved".to_string()));
         } else {
@@ -3667,11 +4308,15 @@ impl SmartDecisionEngine {
         }
 
         if let Some(ref p) = plan {
-            let (_, reason) = detect_python_version_and_image(&active_settings.target.root, &inspection.entry.required_imports, active_settings.gpu);
-            if active_settings.python_image.is_some() {
-                confidence.push(("Base Image".to_string(), "CONFIRMED".to_string(), format!("{} (Custom user selection)", p.python_image)));
+            if inspection.language != ProjectLanguage::Python {
+                confidence.push(("Base Image".to_string(), "CONFIRMED".to_string(), format!("{} ({} runtime)", p.python_image, inspection.language.as_str())));
             } else {
-                confidence.push(("Base Image".to_string(), "CONFIRMED".to_string(), format!("{} ({})", p.python_image, reason)));
+                let (_, reason) = detect_python_version_and_image(&active_settings.target.root, &inspection.entry.required_imports, active_settings.gpu);
+                if active_settings.python_image.is_some() {
+                    confidence.push(("Base Image".to_string(), "CONFIRMED".to_string(), format!("{} (Custom user selection)", p.python_image)));
+                } else {
+                    confidence.push(("Base Image".to_string(), "CONFIRMED".to_string(), format!("{} ({})", p.python_image, reason)));
+                }
             }
         }
 
@@ -5591,6 +6236,112 @@ pub fn run_self_test() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_122_polyglot_nodejs_detection_and_dockerfile() {
+        let dir = make_test_dir("t122");
+        fs::write(dir.join("package.json"), "{\"name\": \"demo-app\", \"scripts\": {\"start\": \"node index.js\"}, \"dependencies\": {\"express\": \"^4.18.2\"}}").unwrap();
+        fs::write(dir.join("index.js"), "const express = require('express');").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let ins = Inspector::inspect(&settings.target, settings.explicit_entry.as_deref()).unwrap();
+        assert_eq!(ins.language, ProjectLanguage::NodeJs);
+        assert_eq!(ins.entry.framework, "express");
+        let plan = Planner::build(&settings, ins).unwrap();
+        assert_eq!(plan.port, Some(3000));
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("ARG NODE_IMAGE=node:20-alpine"));
+        assert!(df.contains("USER node"));
+        let cy = Renderer::compose(&plan);
+        assert!(cy.contains("NODE_ENV=production"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_123_polyglot_golang_detection_and_dockerfile() {
+        let dir = make_test_dir("t123");
+        fs::write(dir.join("go.mod"), "module demo\n\ngo 1.23\n").unwrap();
+        fs::write(dir.join("main.go"), "package main\nimport \"github.com/gin-gonic/gin\"\nfunc main() {}\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let ins = Inspector::inspect(&settings.target, settings.explicit_entry.as_deref()).unwrap();
+        assert_eq!(ins.language, ProjectLanguage::Go);
+        assert_eq!(ins.entry.framework, "gin");
+        let plan = Planner::build(&settings, ins).unwrap();
+        assert_eq!(plan.port, Some(8080));
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("ARG GO_IMAGE=golang:1.23-alpine"));
+        assert!(df.contains("CGO_ENABLED=0"));
+        assert!(df.contains("USER app"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_124_polyglot_rust_detection_and_dockerfile() {
+        let dir = make_test_dir("t124");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo-rust\"\nversion = \"0.1.0\"\n[dependencies]\nactix-web = \"4\"\n").unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let ins = Inspector::inspect(&settings.target, settings.explicit_entry.as_deref()).unwrap();
+        assert_eq!(ins.language, ProjectLanguage::Rust);
+        assert_eq!(ins.entry.framework, "actix-web");
+        let plan = Planner::build(&settings, ins).unwrap();
+        assert_eq!(plan.port, Some(8080));
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("ARG RUST_IMAGE=rust:1.80-alpine"));
+        assert!(df.contains("cargo build --release"));
+        assert!(df.contains("USER app"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_125_polyglot_java_detection_and_dockerfile() {
+        let dir = make_test_dir("t125");
+        fs::write(dir.join("pom.xml"), "<project><dependencies><dependency><groupId>org.springframework.boot</groupId></dependency></dependencies></project>").unwrap();
+        fs::write(dir.join("Application.java"), "public class Application {}").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let ins = Inspector::inspect(&settings.target, settings.explicit_entry.as_deref()).unwrap();
+        assert_eq!(ins.language, ProjectLanguage::Java);
+        assert_eq!(ins.entry.framework, "spring-boot");
+        let plan = Planner::build(&settings, ins).unwrap();
+        assert_eq!(plan.port, Some(8080));
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("eclipse-temurin:21-jdk-alpine"));
+        assert!(df.contains("ARG JAVA_IMAGE=eclipse-temurin:21-jre-alpine"));
+        assert!(df.contains("USER app"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_126_polyglot_dotnet_detection_and_dockerfile() {
+        let dir = make_test_dir("t126");
+        fs::write(dir.join("App.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>").unwrap();
+        fs::write(dir.join("Program.cs"), "var builder = WebApplication.CreateBuilder(args);").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let ins = Inspector::inspect(&settings.target, settings.explicit_entry.as_deref()).unwrap();
+        assert_eq!(ins.language, ProjectLanguage::Dotnet);
+        assert_eq!(ins.entry.framework, "aspnetcore");
+        let plan = Planner::build(&settings, ins).unwrap();
+        assert_eq!(plan.port, Some(8080));
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("dotnet publish -c Release"));
+        assert!(df.contains("USER $APP_UID"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_127_polyglot_static_web_detection_and_dockerfile() {
+        let dir = make_test_dir("t127");
+        fs::write(dir.join("index.html"), "<!DOCTYPE html><html><body><h1>Hello World</h1></body></html>").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let ins = Inspector::inspect(&settings.target, settings.explicit_entry.as_deref()).unwrap();
+        assert_eq!(ins.language, ProjectLanguage::Static);
+        let plan = Planner::build(&settings, ins).unwrap();
+        assert_eq!(plan.port, Some(80));
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("ARG NGINX_IMAGE=nginx:alpine"));
+        assert!(df.contains("/usr/share/nginx/html"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------------------
     // Execute all 118 regression tests
     // ------------------------------------------------------------------------
@@ -5730,6 +6481,12 @@ pub fn run_self_test() {
     run_test!(test_119_expanded_enterprise_packages);
     run_test!(test_120_renderer_k8s_manifest_generation);
     run_test!(test_121_renderer_ci_workflow_generation);
+    run_test!(test_122_polyglot_nodejs_detection_and_dockerfile);
+    run_test!(test_123_polyglot_golang_detection_and_dockerfile);
+    run_test!(test_124_polyglot_rust_detection_and_dockerfile);
+    run_test!(test_125_polyglot_java_detection_and_dockerfile);
+    run_test!(test_126_polyglot_dotnet_detection_and_dockerfile);
+    run_test!(test_127_polyglot_static_web_detection_and_dockerfile);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);

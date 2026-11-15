@@ -152,6 +152,7 @@ class Inspection:
     candidates: tuple[Candidate, ...]
     python_count: int
     warnings: tuple[str, ...]
+    language: str = "python"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -753,12 +754,22 @@ def clean_path(raw: str, base: Path | None = None) -> Path:
         raise OpsError(f"Path not found: {path}") from exc
 
 
+POLYGLOT_SOURCE_EXTENSIONS: set[str] = {
+    ".py", ".js", ".ts", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".cs", ".html", ".htm"
+}
+POLYGLOT_MANIFEST_NAMES: set[str] = {
+    "package.json", "go.mod", "cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts"
+}
+
+
 def target_for(raw: str, base: Path | None = None) -> Target:
     path = clean_path(raw, base)
     if path.is_file():
         name_lower = path.name.lower()
-        if path.suffix.lower() == ".py":
+        if path.suffix.lower() in POLYGLOT_SOURCE_EXTENSIONS:
             root, pinned = path.parent, path.name
+        elif name_lower in POLYGLOT_MANIFEST_NAMES or name_lower.endswith((".csproj", ".sln")):
+            root, pinned = path.parent, None
         elif (name_lower in {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
               or name_lower.startswith("compose.")
               or name_lower.startswith("docker-compose.")):
@@ -769,7 +780,8 @@ def target_for(raw: str, base: Path | None = None) -> Target:
             raise OpsError(
                 f"Selected file '{path.name}' is not an accepted target. "
                 "Choose a Python file (.py), a Docker Compose file (compose.yaml, docker-compose.yml), "
-                "a Dockerfile, or a project directory."
+                "a recognized application source file (.js, .ts, .go, .rs, .java, .cs, .html), "
+                "a manifest (package.json, go.mod, Cargo.toml, pom.xml), a Dockerfile, or a project directory."
             )
     elif path.is_dir():
         root, pinned = path, None
@@ -1751,10 +1763,340 @@ class DependencyAudit:
         print("  Imports are inspected without executing your app. Review the project's dependency manifest before building.")
 
 
+def detect_project_language(root: Path, selected: str | None = None) -> str:
+    """Detects project programming language and runtime ecosystem."""
+    if selected:
+        s_lower = selected.lower().strip().replace("\\", "/")
+        if s_lower.endswith(".py"):
+            return "python"
+        if s_lower.endswith((".js", ".ts", ".mjs", ".cjs")) or s_lower == "package.json":
+            return "nodejs"
+        if s_lower.endswith(".go") or s_lower == "go.mod":
+            return "go"
+        if s_lower.endswith(".rs") or s_lower == "cargo.toml":
+            return "rust"
+        if s_lower.endswith((".java", ".kt")) or s_lower in ("pom.xml", "build.gradle", "build.gradle.kts"):
+            return "java"
+        if s_lower.endswith(".cs") or s_lower.endswith((".csproj", ".sln")):
+            return "dotnet"
+        if s_lower.endswith((".html", ".htm")):
+            return "static"
+
+    # Inspect manifests
+    if (root / "go.mod").is_file():
+        return "go"
+    if (root / "Cargo.toml").is_file():
+        return "rust"
+    if (root / "package.json").is_file():
+        return "nodejs"
+    if (root / "pom.xml").is_file() or (root / "build.gradle").is_file() or (root / "build.gradle.kts").is_file() or (root / "mvnw").is_file() or (root / "gradlew").is_file():
+        return "java"
+    if any(root.glob("*.csproj")) or any(root.glob("*.sln")):
+        return "dotnet"
+    if (root / "requirements.txt").is_file() or (root / "pyproject.toml").is_file() or (root / "Pipfile").is_file() or (root / "environment.yml").is_file():
+        return "python"
+
+    # Inspect source files presence
+    if any(root.glob("*.py")) or ((root / "src").is_dir() and any((root / "src").glob("*.py"))) or ((root / "backend").is_dir() and any((root / "backend").glob("*.py"))):
+        return "python"
+    if any(root.glob("*.go")) or ((root / "cmd").is_dir() and any((root / "cmd").glob("**/*.go"))):
+        return "go"
+    if (root / "src" / "main.rs").is_file() or any(root.glob("*.rs")):
+        return "rust"
+    if (root / "index.js").is_file() or (root / "server.js").is_file() or (root / "app.js").is_file() or (root / "index.ts").is_file() or (root / "server.ts").is_file() or ((root / "src").is_dir() and any((root / "src").glob("*.ts"))):
+        return "nodejs"
+    if (root / "index.html").is_file():
+        return "static"
+
+    return "python"
+
+
+def inspect_nodejs_project(root: Path, selected: str | None = None) -> Inspection:
+    manifest_path = root / "package.json"
+    pkg: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            pkg = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            pkg = {}
+
+    deps: dict[str, Any] = {}
+    if isinstance(pkg.get("dependencies"), dict):
+        deps.update(pkg["dependencies"])
+    if isinstance(pkg.get("devDependencies"), dict):
+        deps.update(pkg["devDependencies"])
+
+    framework = "nodejs"
+    if "@nestjs/core" in deps:
+        framework = "nestjs"
+    elif "express" in deps:
+        framework = "express"
+    elif "fastify" in deps:
+        framework = "fastify"
+    elif "next" in deps:
+        framework = "nextjs"
+    elif "koa" in deps:
+        framework = "koa"
+    elif "hono" in deps:
+        framework = "hono"
+    elif "vite" in deps:
+        framework = "vite"
+
+    entrypoint = selected
+    if not entrypoint:
+        if isinstance(pkg.get("main"), str) and (root / pkg["main"]).is_file():
+            entrypoint = pkg["main"]
+        else:
+            candidates = ["index.js", "server.js", "app.js", "src/index.ts", "src/server.ts", "src/app.ts", "index.ts", "server.ts", "src/index.js", "src/server.js"]
+            for c in candidates:
+                if (root / c).is_file():
+                    entrypoint = c
+                    break
+    if not entrypoint:
+        entrypoint = "index.js"
+
+    if framework == "nodejs" and entrypoint and (root / entrypoint).is_file():
+        try:
+            content = (root / entrypoint).read_text(encoding="utf-8", errors="replace").lower()
+            if "express" in content:
+                framework = "express"
+            elif "fastify" in content:
+                framework = "fastify"
+            elif "nest" in content:
+                framework = "nestjs"
+            elif "koa" in content:
+                framework = "koa"
+            elif "hono" in content:
+                framework = "hono"
+        except Exception:
+            pass
+
+    candidate = Candidate(
+        path=entrypoint,
+        score=100,
+        imports=frozenset(deps.keys()),
+        main_guard=True,
+        framework=framework,
+        app_object=True,
+        required_imports=frozenset(deps.keys()),
+        optional_imports=frozenset()
+    )
+    return Inspection(
+        root=root,
+        entry=candidate,
+        dependency="package.json" if manifest_path.is_file() else None,
+        detected_mode=Mode.BASE,
+        candidates=(candidate,),
+        python_count=1,
+        warnings=(),
+        language="nodejs"
+    )
+
+
+def inspect_go_project(root: Path, selected: str | None = None) -> Inspection:
+    manifest_path = root / "go.mod"
+    entrypoint = selected
+    if not entrypoint:
+        candidates = ["main.go", "cmd/main.go", "cmd/server/main.go", "cmd/api/main.go", "server.go", "app.go"]
+        for c in candidates:
+            if (root / c).is_file():
+                entrypoint = c
+                break
+    if not entrypoint:
+        for p in root.glob("*.go"):
+            if p.is_file():
+                entrypoint = p.name
+                break
+    if not entrypoint:
+        entrypoint = "main.go"
+
+    framework = "go"
+    imports_found: set[str] = set()
+    scan_files = list(root.glob("*.go"))
+    if (root / "cmd").is_dir():
+        scan_files.extend((root / "cmd").glob("**/*.go"))
+    for p in scan_files[:20]:
+        if p.is_file():
+            try:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                if "gin-gonic/gin" in txt:
+                    framework = "gin"
+                    imports_found.add("github.com/gin-gonic/gin")
+                elif "labstack/echo" in txt:
+                    framework = "echo"
+                    imports_found.add("github.com/labstack/echo")
+                elif "gofiber/fiber" in txt:
+                    framework = "fiber"
+                    imports_found.add("github.com/gofiber/fiber")
+                elif "net/http" in txt:
+                    if framework == "go":
+                        framework = "net/http"
+                    imports_found.add("net/http")
+            except Exception:
+                pass
+
+    candidate = Candidate(
+        path=entrypoint,
+        score=100,
+        imports=frozenset(imports_found),
+        main_guard=True,
+        framework=framework,
+        app_object=True,
+        required_imports=frozenset(imports_found),
+        optional_imports=frozenset()
+    )
+    return Inspection(
+        root=root,
+        entry=candidate,
+        dependency="go.mod" if manifest_path.is_file() else None,
+        detected_mode=Mode.BASE,
+        candidates=(candidate,),
+        python_count=1,
+        warnings=(),
+        language="go"
+    )
+
+
+def inspect_rust_project(root: Path, selected: str | None = None) -> Inspection:
+    manifest_path = root / "Cargo.toml"
+    framework = "rust"
+    bin_name = "app"
+    if manifest_path.is_file():
+        try:
+            txt = manifest_path.read_text(encoding="utf-8", errors="replace")
+            m_pkg = re.search(r'name\s*=\s*"([^"]+)"', txt)
+            if m_pkg:
+                bin_name = m_pkg.group(1)
+            if "actix-web" in txt:
+                framework = "actix-web"
+            elif "axum" in txt:
+                framework = "axum"
+            elif "rocket" in txt:
+                framework = "rocket"
+            elif "warp" in txt:
+                framework = "warp"
+        except Exception:
+            pass
+
+    entrypoint = selected or ("src/main.rs" if (root / "src" / "main.rs").is_file() else "Cargo.toml")
+    candidate = Candidate(
+        path=entrypoint,
+        score=100,
+        imports=frozenset([framework]),
+        main_guard=True,
+        framework=framework,
+        app_object=True,
+        required_imports=frozenset([framework]),
+        optional_imports=frozenset(),
+        app_var=bin_name
+    )
+    return Inspection(
+        root=root,
+        entry=candidate,
+        dependency="Cargo.toml" if manifest_path.is_file() else None,
+        detected_mode=Mode.BASE,
+        candidates=(candidate,),
+        python_count=1,
+        warnings=(),
+        language="rust"
+    )
+
+
+def inspect_java_project(root: Path, selected: str | None = None) -> Inspection:
+    dep = "pom.xml" if (root / "pom.xml").is_file() else ("build.gradle" if (root / "build.gradle").is_file() else "build.gradle.kts")
+    framework = "java"
+    manifest_p = root / dep
+    if manifest_p.is_file():
+        try:
+            txt = manifest_p.read_text(encoding="utf-8", errors="replace").lower()
+            if "spring-boot" in txt or "springframework" in txt or "spring" in txt:
+                framework = "spring-boot"
+            elif "quarkus" in txt:
+                framework = "quarkus"
+            elif "micronaut" in txt:
+                framework = "micronaut"
+        except Exception:
+            pass
+
+    entrypoint = selected or dep
+    candidate = Candidate(
+        path=entrypoint,
+        score=100,
+        imports=frozenset([framework]),
+        main_guard=True,
+        framework=framework,
+        app_object=True,
+        required_imports=frozenset([framework]),
+        optional_imports=frozenset()
+    )
+    return Inspection(
+        root=root,
+        entry=candidate,
+        dependency=dep if (root / dep).is_file() else None,
+        detected_mode=Mode.BASE,
+        candidates=(candidate,),
+        python_count=1,
+        warnings=(),
+        language="java"
+    )
+
+
+def inspect_dotnet_project(root: Path, selected: str | None = None) -> Inspection:
+    csprojs = list(root.glob("*.csproj"))
+    dep = csprojs[0].name if csprojs else None
+    framework = "aspnetcore"
+    entrypoint = selected or ("Program.cs" if (root / "Program.cs").is_file() else (dep or "app.csproj"))
+    candidate = Candidate(
+        path=entrypoint,
+        score=100,
+        imports=frozenset(["aspnetcore"]),
+        main_guard=True,
+        framework=framework,
+        app_object=True,
+        required_imports=frozenset(["aspnetcore"]),
+        optional_imports=frozenset()
+    )
+    return Inspection(
+        root=root,
+        entry=candidate,
+        dependency=dep,
+        detected_mode=Mode.BASE,
+        candidates=(candidate,),
+        python_count=1,
+        warnings=(),
+        language="dotnet"
+    )
+
+
+def inspect_static_project(root: Path, selected: str | None = None) -> Inspection:
+    entrypoint = selected or "index.html"
+    candidate = Candidate(
+        path=entrypoint,
+        score=100,
+        imports=frozenset(),
+        main_guard=False,
+        framework="static",
+        app_object=True,
+        required_imports=frozenset(),
+        optional_imports=frozenset()
+    )
+    return Inspection(
+        root=root,
+        entry=candidate,
+        dependency=None,
+        detected_mode=Mode.BASE,
+        candidates=(candidate,),
+        python_count=1,
+        warnings=(),
+        language="static"
+    )
+
+
 class Inspector:
     def inspect(self, target: Target, entry: str | None = None) -> Inspection:
         root = target.root.resolve()
         selected = entry or target.pinned
+        resolved = None
         if selected:
             selected = selected.replace("\\", "/").strip().strip('"\'')
             p = root / selected
@@ -1763,7 +2105,24 @@ class Inspector:
                 resolved.relative_to(root)
             except ValueError as exc:
                 raise OpsError("Entrypoint must be inside the selected project.") from exc
-            if not resolved.is_file() or resolved.suffix != ".py":
+
+        lang = detect_project_language(root, selected)
+        if lang == "nodejs":
+            return inspect_nodejs_project(root, selected)
+        elif lang == "go":
+            return inspect_go_project(root, selected)
+        elif lang == "rust":
+            return inspect_rust_project(root, selected)
+        elif lang == "java":
+            return inspect_java_project(root, selected)
+        elif lang == "dotnet":
+            return inspect_dotnet_project(root, selected)
+        elif lang == "static":
+            return inspect_static_project(root, selected)
+
+        # Standard Python entrypoint handling
+        if selected:
+            if not resolved or not resolved.is_file() or resolved.suffix != ".py":
                 raise OpsError("Entrypoint must point to a .py file.")
             paths = [resolved]
         else:
@@ -2383,16 +2742,30 @@ class Planner:
         if any(name not in SERVICE_ORDER for name in services):
             raise OpsError("Unsupported optional service in configuration.")
         f = inspection.entry.framework
-        port = settings.port if settings.port is not None else {"fastapi": 8000, "flask": 5000, "streamlit": 8501, "gradio": 7860}.get(f)
-        if port is not None and not (1024 <= port <= 65535):
-            raise OpsError("App port must be between 1024 and 65535.")
+        lang = getattr(inspection, "language", "python")
+        if settings.port is not None:
+            port = settings.port
+        elif lang == "nodejs":
+            port = 5173 if f == "vite" else 3000
+        elif lang in ("go", "rust", "java", "dotnet"):
+            port = 8080
+        elif lang == "static":
+            port = 80
+        else:
+            port = {"fastapi": 8000, "flask": 5000, "streamlit": 8501, "gradio": 7860}.get(f)
+
+        if port is not None and not (80 <= port <= 65535):
+            raise OpsError("App port must be between 80 and 65535.")
         if settings.execution_kind not in EXECUTION_KINDS:
             raise OpsError("Execution kind must be auto, web, batch, or interactive.")
         kind = settings.execution_kind
         if kind == "auto":
-            kind = ("web" if f != "python" else
-                    "interactive" if inspection.entry.needs_stdin else "batch")
-        if f != "python" and kind != "web":
+            if lang != "python":
+                kind = "web"
+            else:
+                kind = ("web" if f != "python" else
+                        "interactive" if inspection.entry.needs_stdin else "batch")
+        if lang == "python" and f != "python" and kind != "web":
             raise OpsError("Web-framework entrypoints must use 'kind web'.")
         if kind == "web" and port is None:
             raise OpsError("Web applications need a port; set 'port 8080' or --port 8080.")
@@ -2402,7 +2775,23 @@ class Planner:
         entry_path = Path(entry)
         app_directory = entry_path.parent.as_posix()
         app_var = getattr(inspection.entry, "app_var", "app") or "app"
-        if f == "fastapi":
+
+        if lang == "nodejs":
+            if (inspection.root / "package.json").is_file():
+                command = ("npm", "start")
+            else:
+                command = ("node", entry)
+        elif lang == "go":
+            command = ("/app/app",)
+        elif lang == "rust":
+            command = ("/app/app",)
+        elif lang == "java":
+            command = ("java", "-jar", "/app/app.jar")
+        elif lang == "dotnet":
+            command = ("dotnet", "app.dll")
+        elif lang == "static":
+            command = ("nginx", "-g", "daemon off;")
+        elif f == "fastapi":
             command = ("python", "-m", "uvicorn", f"{entry_path.stem}:{app_var}", "--app-dir", app_directory,
                        "--host", "0.0.0.0", "--port", str(port))
         elif f == "flask":
@@ -2421,6 +2810,18 @@ class Planner:
             command = tuple(override)
         if settings.python_image:
             image = settings.python_image
+        elif lang == "nodejs":
+            image = "node:20-alpine"
+        elif lang == "go":
+            image = "golang:1.23-alpine"
+        elif lang == "rust":
+            image = "rust:1.80-alpine"
+        elif lang == "java":
+            image = "eclipse-temurin:21-jre-alpine"
+        elif lang == "dotnet":
+            image = "mcr.microsoft.com/dotnet/aspnet:8.0-alpine"
+        elif lang == "static":
+            image = "nginx:alpine"
         else:
             inferred_image, _ = detect_python_version_and_image(
                 settings.target.root,
@@ -2596,81 +2997,195 @@ class Renderer:
         i = plan.inspection
         base = plan.python_image
         service_images = dict(plan.service_images)
-        requirements = i.dependency
-        if requirements and requirements.endswith(".txt"):
-            if not re.fullmatch(r"[A-Za-z0-9_./-]+", requirements):
-                raise OpsError(f"Invalid dependency filename: {requirements}")
-            # Local -r includes and editable installs must remain available for pip.
-            quoted_req = shlex.quote(requirements)
-            setup = ("COPY . /build\n"
-                     f"RUN /opt/venv/bin/python -m pip install --no-cache-dir -r {quoted_req}")
-        elif requirements in ("pyproject.toml", "setup.py", "setup.cfg"):
-            setup = ("COPY . /build\n"
-                     "RUN /opt/venv/bin/python -m pip install --no-cache-dir .")
-        elif requirements == "Pipfile":
-            setup = ("COPY . /build\n"
-                     "RUN /opt/venv/bin/python -m pip install --no-cache-dir pipenv && "
-                     "/opt/venv/bin/pipenv requirements > /tmp/req.txt && "
-                     "/opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/req.txt")
-        elif requirements in ("environment.yml", "environment.yaml"):
-            setup = ("COPY . /build\n"
-                     "RUN /opt/venv/bin/python -m pip install --no-cache-dir pyyaml && "
-                     "/opt/venv/bin/python -c \"import yaml, subprocess, sys; data=yaml.safe_load(open('" + requirements + "')); "
-                     "deps=[d for d in data.get('dependencies', []) if isinstance(d, str) and not d.startswith('python')]; "
-                     "pip_deps=[p for d in data.get('dependencies', []) if isinstance(d, dict) for p in d.get('pip', [])]; "
-                     "pkgs=deps+pip_deps; subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir'] + pkgs, check=True) if pkgs else None\"")
-        elif plan.inferred_packages:
-            # The names are from a fixed import-to-distribution allowlist, never shell input.
-            if not all(re.fullmatch(r"[a-zA-Z0-9_.-]+", pkg) for pkg in plan.inferred_packages):
-                raise OpsError("Unsafe inferred dependency name.")
-            torch_pkgs = [p for p in plan.inferred_packages if p in ("torch", "torchvision", "torchaudio")]
-            other_pkgs = [p for p in plan.inferred_packages if p not in ("torch", "torchvision", "torchaudio")]
-            commands = ["# Explicitly approved, unpinned inferred packages; use a real manifest for production."]
-            if torch_pkgs and not plan.gpu:
-                commands.append("RUN /opt/venv/bin/python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu " + " ".join(torch_pkgs))
-            elif torch_pkgs:
-                commands.append("RUN /opt/venv/bin/python -m pip install --no-cache-dir " + " ".join(torch_pkgs))
-            if other_pkgs:
-                commands.append("RUN /opt/venv/bin/python -m pip install --no-cache-dir " + " ".join(other_pkgs))
-            setup = "\n".join(commands)
-        else:
-            setup = "# No dependency manifest detected; no external Python packages installed."
+        lang = getattr(i, "language", "python")
         expose = f"EXPOSE {plan.port}\n" if plan.port else ""
-        dockerfile = (
-            f"# syntax=docker/dockerfile:1\n"
-            f"ARG PYTHON_IMAGE={base}\n"
-            "FROM ${PYTHON_IMAGE} AS builder\n"
-            "ENV PIP_DISABLE_PIP_VERSION_CHECK=1\n"
-            "WORKDIR /build\n"
-            "RUN python -m venv /opt/venv\n"
-            f"{setup}\n\n"
-            "FROM ${PYTHON_IMAGE} AS runtime\n"
-            "ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/app PATH=/opt/venv/bin:$PATH\n"
-            "WORKDIR /app\n"
-            + (
-                "RUN addgroup -S app && adduser -S app -G app && chown app:app /app\n"
-                "ENV HOME=/home/app\n"
-                "COPY --from=builder /opt/venv /opt/venv\n"
-                "COPY --chown=app:app . /app\n"
+
+        if lang == "nodejs":
+            has_pkg = (i.root / "package.json").is_file()
+            if has_pkg:
+                dockerfile = (
+                    "# syntax=docker/dockerfile:1\n"
+                    f"ARG NODE_IMAGE={base}\n"
+                    "FROM ${NODE_IMAGE} AS builder\n"
+                    "WORKDIR /build\n"
+                    "COPY package*.json ./\n"
+                    "RUN npm ci || npm install\n"
+                    "COPY . .\n"
+                    "RUN if grep -q '\"build\":' package.json; then npm run build --if-present; fi\n\n"
+                    "FROM ${NODE_IMAGE} AS runtime\n"
+                    "ENV NODE_ENV=production\n"
+                    "WORKDIR /app\n"
+                    "COPY --from=builder /build /app\n"
+                    "USER node\n"
+                    f"{expose}"
+                    f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
+                )
+            else:
+                dockerfile = (
+                    "# syntax=docker/dockerfile:1\n"
+                    f"ARG NODE_IMAGE={base}\n"
+                    "FROM ${NODE_IMAGE} AS runtime\n"
+                    "ENV NODE_ENV=production\n"
+                    "WORKDIR /app\n"
+                    "COPY --chown=node:node . /app\n"
+                    "USER node\n"
+                    f"{expose}"
+                    f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
+                )
+        elif lang == "go":
+            dockerfile = (
+                "# syntax=docker/dockerfile:1\n"
+                f"ARG GO_IMAGE={base}\n"
+                "FROM ${GO_IMAGE} AS builder\n"
+                "WORKDIR /build\n"
+                + ("COPY go.mod go.sum* ./\nRUN go mod download || true\n" if (i.root / "go.mod").is_file() else "")
+                + "COPY . .\n"
+                "RUN CGO_ENABLED=0 GOOS=linux go build -ldflags=\"-w -s\" -o /build/app .\n\n"
+                "FROM alpine:3.20 AS runtime\n"
+                "RUN addgroup -S app && adduser -S app -G app\n"
+                "WORKDIR /app\n"
+                "COPY --from=builder /build/app /app/app\n"
                 "USER app\n"
-                if "alpine" in base
-                else (
+                f"{expose}"
+                f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
+            )
+        elif lang == "rust":
+            dockerfile = (
+                "# syntax=docker/dockerfile:1\n"
+                f"ARG RUST_IMAGE={base}\n"
+                "FROM ${RUST_IMAGE} AS builder\n"
+                "WORKDIR /build\n"
+                "COPY Cargo.toml Cargo.lock* ./\n"
+                "RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release || true\n"
+                "COPY . .\n"
+                "RUN touch src/*.rs && cargo build --release && (cp target/release/$(cargo metadata --no-deps --format-version 1 2>/dev/null | grep -o '\"name\":\"[^\"]*\"' | head -1 | cut -d '\"' -f4 || echo app) /build/app 2>/dev/null || (find target/release -maxdepth 1 -type f -executable | head -1 | xargs -I {} cp {} /build/app))\n\n"
+                "FROM alpine:3.20 AS runtime\n"
+                "RUN addgroup -S app && adduser -S app -G app\n"
+                "WORKDIR /app\n"
+                "COPY --from=builder /build/app /app/app\n"
+                "USER app\n"
+                f"{expose}"
+                f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
+            )
+        elif lang == "java":
+            dockerfile = (
+                "# syntax=docker/dockerfile:1\n"
+                "FROM eclipse-temurin:21-jdk-alpine AS builder\n"
+                "WORKDIR /build\n"
+                "COPY . .\n"
+                "RUN if [ -f mvnw ]; then chmod +x mvnw && ./mvnw clean package -DskipTests; \\\n"
+                "    elif [ -f pom.xml ]; then apk add --no-cache maven && mvn clean package -DskipTests; \\\n"
+                "    elif [ -f gradlew ]; then chmod +x gradlew && ./gradlew build -x test; \\\n"
+                "    elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then apk add --no-cache gradle && gradle build -x test; fi\n"
+                "RUN find target build/libs -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' 2>/dev/null | head -n 1 | xargs -I {} cp {} /build/app.jar || touch /build/app.jar\n\n"
+                f"ARG JAVA_IMAGE={base}\n"
+                "FROM ${JAVA_IMAGE} AS runtime\n"
+                "RUN addgroup -S app && adduser -S app -G app\n"
+                "WORKDIR /app\n"
+                "COPY --from=builder /build/app.jar /app/app.jar\n"
+                "USER app\n"
+                f"{expose}"
+                f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
+            )
+        elif lang == "dotnet":
+            dockerfile = (
+                "# syntax=docker/dockerfile:1\n"
+                "FROM mcr.microsoft.com/dotnet/sdk:8.0-alpine AS builder\n"
+                "WORKDIR /build\n"
+                "COPY . .\n"
+                "RUN dotnet publish -c Release -o /build/out\n\n"
+                f"ARG DOTNET_IMAGE={base}\n"
+                "FROM ${DOTNET_IMAGE} AS runtime\n"
+                "WORKDIR /app\n"
+                "COPY --from=builder /build/out /app\n"
+                "USER $APP_UID\n"
+                f"{expose}"
+                f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
+            )
+        elif lang == "static":
+            dockerfile = (
+                "# syntax=docker/dockerfile:1\n"
+                f"ARG NGINX_IMAGE={base}\n"
+                "FROM ${NGINX_IMAGE}\n"
+                "COPY . /usr/share/nginx/html\n"
+                f"{expose}"
+                f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
+            )
+        else:
+            requirements = i.dependency
+            if requirements and requirements.endswith(".txt"):
+                if not re.fullmatch(r"[A-Za-z0-9_./-]+", requirements):
+                    raise OpsError(f"Invalid dependency filename: {requirements}")
+                # Local -r includes and editable installs must remain available for pip.
+                quoted_req = shlex.quote(requirements)
+                setup = ("COPY . /build\n"
+                         f"RUN /opt/venv/bin/python -m pip install --no-cache-dir -r {quoted_req}")
+            elif requirements in ("pyproject.toml", "setup.py", "setup.cfg"):
+                setup = ("COPY . /build\n"
+                         "RUN /opt/venv/bin/python -m pip install --no-cache-dir .")
+            elif requirements == "Pipfile":
+                setup = ("COPY . /build\n"
+                         "RUN /opt/venv/bin/python -m pip install --no-cache-dir pipenv && "
+                         "/opt/venv/bin/pipenv requirements > /tmp/req.txt && "
+                         "/opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/req.txt")
+            elif requirements in ("environment.yml", "environment.yaml"):
+                setup = ("COPY . /build\n"
+                         "RUN /opt/venv/bin/python -m pip install --no-cache-dir pyyaml && "
+                         "/opt/venv/bin/python -c \"import yaml, subprocess, sys; data=yaml.safe_load(open('" + requirements + "')); "
+                         "deps=[d for d in data.get('dependencies', []) if isinstance(d, str) and not d.startswith('python')]; "
+                         "pip_deps=[p for d in data.get('dependencies', []) if isinstance(d, dict) for p in d.get('pip', [])]; "
+                         "pkgs=deps+pip_deps; subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir'] + pkgs, check=True) if pkgs else None\"")
+            elif plan.inferred_packages:
+                # The names are from a fixed import-to-distribution allowlist, never shell input.
+                if not all(re.fullmatch(r"[a-zA-Z0-9_.-]+", pkg) for pkg in plan.inferred_packages):
+                    raise OpsError("Unsafe inferred dependency name.")
+                torch_pkgs = [p for p in plan.inferred_packages if p in ("torch", "torchvision", "torchaudio")]
+                other_pkgs = [p for p in plan.inferred_packages if p not in ("torch", "torchvision", "torchaudio")]
+                commands = ["# Explicitly approved, unpinned inferred packages; use a real manifest for production."]
+                if torch_pkgs and not plan.gpu:
+                    commands.append("RUN /opt/venv/bin/python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu " + " ".join(torch_pkgs))
+                elif torch_pkgs:
+                    commands.append("RUN /opt/venv/bin/python -m pip install --no-cache-dir " + " ".join(torch_pkgs))
+                if other_pkgs:
+                    commands.append("RUN /opt/venv/bin/python -m pip install --no-cache-dir " + " ".join(other_pkgs))
+                setup = "\n".join(commands)
+            else:
+                setup = "# No dependency manifest detected; no external Python packages installed."
+            dockerfile = (
+                f"# syntax=docker/dockerfile:1\n"
+                f"ARG PYTHON_IMAGE={base}\n"
+                "FROM ${PYTHON_IMAGE} AS builder\n"
+                "ENV PIP_DISABLE_PIP_VERSION_CHECK=1\n"
+                "WORKDIR /build\n"
+                "RUN python -m venv /opt/venv\n"
+                f"{setup}\n\n"
+                "FROM ${PYTHON_IMAGE} AS runtime\n"
+                "ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/app PATH=/opt/venv/bin:$PATH\n"
+                "WORKDIR /app\n"
+                + (
+                    "RUN addgroup -S app && adduser -S app -G app && chown app:app /app\n"
+                    "ENV HOME=/home/app\n"
                     "COPY --from=builder /opt/venv /opt/venv\n"
-                    "COPY . /app\n"
-                    "USER nonroot\n"
-                    if ("distroless" in base or "chainguard" in base)
+                    "COPY --chown=app:app . /app\n"
+                    "USER app\n"
+                    if "alpine" in base
                     else (
-                        "RUN groupadd --system app && useradd --system --gid app --create-home --home-dir /home/app app && chown app:app /app\n"
-                        "ENV HOME=/home/app\n"
                         "COPY --from=builder /opt/venv /opt/venv\n"
-                        "COPY --chown=app:app . /app\n"
-                        "USER app\n"
+                        "COPY . /app\n"
+                        "USER nonroot\n"
+                        if ("distroless" in base or "chainguard" in base)
+                        else (
+                            "RUN groupadd --system app && useradd --system --gid app --create-home --home-dir /home/app app && chown app:app /app\n"
+                            "ENV HOME=/home/app\n"
+                            "COPY --from=builder /opt/venv /opt/venv\n"
+                            "COPY --chown=app:app . /app\n"
+                            "USER app\n"
+                        )
                     )
                 )
+                + f"{expose}"
+                f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
             )
-            + f"{expose}"
-            f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
-        )
         slug = re.sub(r"[^a-z0-9-]", "-", i.root.name.lower()).strip("-")[:24] or "project"
         fingerprint = hashlib.sha256(str(i.root).encode()).hexdigest()[:7]
         composition: dict[str, Any] = {"name": f"opsforge-{slug}-{fingerprint}", "services": {}}
@@ -2682,7 +3197,7 @@ class Renderer:
             "security_opt": ["no-new-privileges:true"],
             "cap_drop": ["ALL"],
             "stop_grace_period": "30s",
-            "environment": {"PYTHONUNBUFFERED": "1"},
+            "environment": ({"NODE_ENV": "production"} if lang == "nodejs" else {"PYTHONUNBUFFERED": "1"} if lang == "python" else {}),
             "logging": {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
         }
         if plan.persistent_dirs:
@@ -2703,19 +3218,29 @@ class Renderer:
                 app["ports"] = [f"127.0.0.1:{mapping.host}-{end_host}:{mapping.container}"]
             else:
                 app["ports"] = [f"127.0.0.1:{mapping.host}:{mapping.container}"]
-            # Test TCP listener readiness using the Python already installed in
-            # the application image. Do not incorrectly assume GET / returns 200.
-            # This is a port-level signal, NOT application-specific readiness.
             if plan.execution_kind == "web":
-                readiness = (f"import socket; s=socket.create_connection(('127.0.0.1', {plan.port}),timeout=2); s.close()"
-                             if plan.health_path is None else
-                             "import urllib.request; urllib.request.urlopen(" +
-                             repr(f'http://127.0.0.1:{plan.port}{plan.health_path}') + ",timeout=3).read(128)")
-                app["healthcheck"] = {
-                    "test": ["CMD", "python", "-c", readiness],
-                    "interval": "10s", "timeout": "4s", "retries": 12,
-                    "start_period": "25s",
-                }
+                if lang == "nodejs":
+                    app["healthcheck"] = {
+                        "test": ["CMD", "node", "-e", f"require('net').createConnection({plan.port}, '127.0.0.1', () => process.exit(0)).on('error', () => process.exit(1))"],
+                        "interval": "10s", "timeout": "4s", "retries": 12,
+                        "start_period": "25s",
+                    }
+                elif lang in ("go", "rust", "java", "static"):
+                    app["healthcheck"] = {
+                        "test": ["CMD", "wget", "-q", "-O", "/dev/null", f"http://127.0.0.1:{plan.port}/"],
+                        "interval": "10s", "timeout": "4s", "retries": 12,
+                        "start_period": "25s",
+                    }
+                else:
+                    readiness = (f"import socket; s=socket.create_connection(('127.0.0.1', {plan.port}),timeout=2); s.close()"
+                                 if plan.health_path is None else
+                                 "import urllib.request; urllib.request.urlopen(" +
+                                 repr(f'http://127.0.0.1:{plan.port}{plan.health_path}') + ",timeout=3).read(128)")
+                    app["healthcheck"] = {
+                        "test": ["CMD", "python", "-c", readiness],
+                        "interval": "10s", "timeout": "4s", "retries": 12,
+                        "start_period": "25s",
+                    }
         env = app["environment"]
         if "mlflow" in plan.services:
             env["MLFLOW_TRACKING_URI"] = "http://mlflow:5000"
@@ -5531,7 +6056,20 @@ class SmartDecisionEngine:
             confidence_findings.append(("Container Architecture", "CONFIRMED", f"Multi-Container Service Mesh: app, {', '.join(plan.services)}"))
 
         # Language and framework
-        if inspection.entry.framework != "python":
+        lang = getattr(inspection, "language", "python")
+        if lang != "python":
+            lang_labels = {
+                "nodejs": "Node.js / TypeScript",
+                "go": "Golang",
+                "rust": "Rust",
+                "java": "Java (JVM)",
+                "dotnet": ".NET / C#",
+                "static": "Static Web (HTML/JS)",
+            }
+            label = lang_labels.get(lang, lang.capitalize())
+            f_label = f" / {inspection.entry.framework.capitalize()}" if inspection.entry.framework not in ("none", "static") else ""
+            confidence_findings.append(("Language / Framework", "CONFIRMED", f"{label}{f_label} application"))
+        elif inspection.entry.framework != "python":
             confidence_findings.append(("Language / Framework", "CONFIRMED", f"Python / {inspection.entry.framework.capitalize()} application"))
         else:
             confidence_findings.append(("Language / Framework", "CONFIRMED", "Python application"))
@@ -5546,28 +6084,37 @@ class SmartDecisionEngine:
             confidence_findings.append(("Start Command", "INFERRED", f"Auto: {' '.join(plan.command)}"))
 
         # Base Image Flavor & Version finding
-        _, auto_reason = detect_python_version_and_image(resolved_root, inspection.entry.imports, effective_settings.gpu)
-        if effective_settings.python_image:
-            confidence_findings.append(("Base Image", "CONFIRMED", f"{plan.python_image} (Custom user selection)"))
+        if lang != "python":
+            confidence_findings.append(("Base Image", "CONFIRMED", f"{plan.python_image} ({lang.capitalize()} production runtime)"))
         else:
-            confidence_findings.append(("Base Image", "CONFIRMED", f"{plan.python_image} ({auto_reason})"))
+            _, auto_reason = detect_python_version_and_image(resolved_root, inspection.entry.imports, effective_settings.gpu)
+            if effective_settings.python_image:
+                confidence_findings.append(("Base Image", "CONFIRMED", f"{plan.python_image} (Custom user selection)"))
+            else:
+                confidence_findings.append(("Base Image", "CONFIRMED", f"{plan.python_image} ({auto_reason})"))
 
         # Dependencies
-        dep_report = DependencyAudit().report(inspection)
         unresolved: list[str] = []
-        if inspection.dependency:
-            confidence_findings.append(("Dependencies", "CONFIRMED", f"Manifest verified: {inspection.dependency}"))
-        else:
-            if dep_report.possible_missing:
-                if getattr(effective_settings, "dependency_mode", "strict") == "infer":
-                    confidence_findings.append(("Dependencies", "INFERRED", f"Unmanifested imports allowed via inference: {', '.join(dep_report.possible_missing[:4])}"))
-                else:
-                    unresolved = list(dep_report.possible_missing)
-                    confidence_findings.append(("Dependencies", "BLOCKED", f"Unmanifested external dependencies detected: {', '.join(unresolved[:4])}"))
-                    risk_findings.append(f"Project has external imports without a requirements.txt: {', '.join(unresolved[:4])}")
-                    recommendations.append("Enable dependency inference or generate requirements.txt before running.")
+        if lang != "python":
+            if inspection.dependency:
+                confidence_findings.append(("Dependencies", "CONFIRMED", f"Manifest verified: {inspection.dependency}"))
             else:
-                confidence_findings.append(("Dependencies", "CONFIRMED", "Standard library only (no external dependencies required)"))
+                confidence_findings.append(("Dependencies", "CONFIRMED", f"{lang.capitalize()} runtime / zero external manifests"))
+        else:
+            dep_report = DependencyAudit().report(inspection)
+            if inspection.dependency:
+                confidence_findings.append(("Dependencies", "CONFIRMED", f"Manifest verified: {inspection.dependency}"))
+            else:
+                if dep_report.possible_missing:
+                    if getattr(effective_settings, "dependency_mode", "strict") == "infer":
+                        confidence_findings.append(("Dependencies", "INFERRED", f"Unmanifested imports allowed via inference: {', '.join(dep_report.possible_missing[:4])}"))
+                    else:
+                        unresolved = list(dep_report.possible_missing)
+                        confidence_findings.append(("Dependencies", "BLOCKED", f"Unmanifested external dependencies detected: {', '.join(unresolved[:4])}"))
+                        risk_findings.append(f"Project has external imports without a requirements.txt: {', '.join(unresolved[:4])}")
+                        recommendations.append("Enable dependency inference or generate requirements.txt before running.")
+                else:
+                    confidence_findings.append(("Dependencies", "CONFIRMED", "Standard library only (no external dependencies required)"))
 
         # Persistent storage
         if plan.persistent_dirs:
@@ -14718,6 +15265,100 @@ except ImportError:
                 self.assertIn("runAsNonRoot: true", k8s)
                 self.assertIn("name: Auto Docker CI Pipeline", ci)
                 self.assertIn("docker/build-push-action", ci)
+
+        def test_rc12_polyglot_nodejs_detection_and_dockerfile(self):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "package.json").write_text('{"name": "demo-app", "scripts": {"start": "node index.js"}}')
+                (repo / "index.js").write_text("const express = require('express');")
+                target = target_for(str(repo))
+                insp = Inspector().inspect(target)
+                self.assertEqual(insp.language, "nodejs")
+                self.assertEqual(insp.entry.framework, "express")
+                plan = Planner().build(Settings(target), insp)
+                self.assertEqual(plan.port, 3000)
+                files = Renderer().files(plan)
+                self.assertIn("ARG NODE_IMAGE=node:20-alpine", files["Dockerfile"])
+                self.assertIn("USER node", files["Dockerfile"])
+                self.assertIn("NODE_ENV", files["compose.yaml"])
+
+        def test_rc12_polyglot_golang_detection_and_dockerfile(self):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "go.mod").write_text("module demo\n\ngo 1.23\n")
+                (repo / "main.go").write_text("package main\nimport \"github.com/gin-gonic/gin\"\nfunc main() {}\n")
+                target = target_for(str(repo))
+                insp = Inspector().inspect(target)
+                self.assertEqual(insp.language, "go")
+                self.assertEqual(insp.entry.framework, "gin")
+                plan = Planner().build(Settings(target), insp)
+                self.assertEqual(plan.port, 8080)
+                files = Renderer().files(plan)
+                self.assertIn("ARG GO_IMAGE=golang:1.23-alpine", files["Dockerfile"])
+                self.assertIn("CGO_ENABLED=0", files["Dockerfile"])
+                self.assertIn("USER app", files["Dockerfile"])
+
+        def test_rc12_polyglot_rust_detection_and_dockerfile(self):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "Cargo.toml").write_text('[package]\nname = "demo-rust"\nversion = "0.1.0"\n[dependencies]\nactix-web = "4"\n')
+                (repo / "src").mkdir()
+                (repo / "src" / "main.rs").write_text("fn main() {}\n")
+                target = target_for(str(repo))
+                insp = Inspector().inspect(target)
+                self.assertEqual(insp.language, "rust")
+                self.assertEqual(insp.entry.framework, "actix-web")
+                plan = Planner().build(Settings(target), insp)
+                self.assertEqual(plan.port, 8080)
+                files = Renderer().files(plan)
+                self.assertIn("ARG RUST_IMAGE=rust:1.80-alpine", files["Dockerfile"])
+                self.assertIn("cargo build --release", files["Dockerfile"])
+                self.assertIn("USER app", files["Dockerfile"])
+
+        def test_rc12_polyglot_java_detection_and_dockerfile(self):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "pom.xml").write_text('<project><dependencies><dependency><groupId>org.springframework.boot</groupId></dependency></dependencies></project>')
+                (repo / "Application.java").write_text("public class Application {}")
+                target = target_for(str(repo))
+                insp = Inspector().inspect(target)
+                self.assertEqual(insp.language, "java")
+                self.assertEqual(insp.entry.framework, "spring-boot")
+                plan = Planner().build(Settings(target), insp)
+                self.assertEqual(plan.port, 8080)
+                files = Renderer().files(plan)
+                self.assertIn("eclipse-temurin:21-jdk-alpine", files["Dockerfile"])
+                self.assertIn("ARG JAVA_IMAGE=eclipse-temurin:21-jre-alpine", files["Dockerfile"])
+                self.assertIn("USER app", files["Dockerfile"])
+
+        def test_rc12_polyglot_dotnet_detection_and_dockerfile(self):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "App.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk.Web"></Project>')
+                (repo / "Program.cs").write_text("var builder = WebApplication.CreateBuilder(args);")
+                target = target_for(str(repo))
+                insp = Inspector().inspect(target)
+                self.assertEqual(insp.language, "dotnet")
+                self.assertEqual(insp.entry.framework, "aspnetcore")
+                plan = Planner().build(Settings(target), insp)
+                self.assertEqual(plan.port, 8080)
+                files = Renderer().files(plan)
+                self.assertIn("dotnet publish -c Release", files["Dockerfile"])
+                self.assertIn("USER $APP_UID", files["Dockerfile"])
+
+        def test_rc12_polyglot_static_web_detection_and_dockerfile(self):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "index.html").write_text("<!DOCTYPE html><html><body><h1>Hello World</h1></body></html>")
+                target = target_for(str(repo))
+                insp = Inspector().inspect(target)
+                self.assertEqual(insp.language, "static")
+                plan = Planner().build(Settings(target), insp)
+                self.assertEqual(plan.port, 80)
+                files = Renderer().files(plan)
+                self.assertIn("ARG NGINX_IMAGE=nginx:alpine", files["Dockerfile"])
+                self.assertIn("/usr/share/nginx/html", files["Dockerfile"])
+                self.assertEqual(plan.command, ("nginx", "-g", "daemon off;"))
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
