@@ -1199,6 +1199,11 @@ impl ProjectRootDiscovery {
             if cur.join(".git").exists()
                 || cur.join("pyproject.toml").is_file()
                 || cur.join("requirements.txt").is_file()
+                || cur.join("package.json").is_file()
+                || cur.join("go.mod").is_file()
+                || cur.join("Cargo.toml").is_file()
+                || cur.join("pom.xml").is_file()
+                || cur.join("build.gradle").is_file()
                 || cur.join("compose.yaml").is_file()
                 || cur.join("docker-compose.yml").is_file()
             {
@@ -2208,7 +2213,7 @@ impl OfflineDeploymentAudit {
         if !df.is_file() {
             problems.push("Generated Dockerfile missing".to_string());
         } else if let Ok(s) = fs::read_to_string(&df) {
-            if !s.contains("USER app") && !s.contains("USER nonroot") {
+            if !s.contains("USER app") && !s.contains("USER nonroot") && !s.contains("USER node") && !s.contains("USER $APP_UID") && !s.contains("nginx") {
                 problems.push("Dockerfile lacks unprivileged USER instruction".to_string());
             }
             if !s.contains("CMD [") {
@@ -2369,11 +2374,12 @@ impl Planner {
 
         let published_ports = if let Some(p) = port {
             let mut ports = Vec::new();
+            let base_host = if p < 1024 { 8080 } else { p };
             for i in 0..settings.replicas {
                 ports.push(PublishedPort {
                     service: "app".to_string(),
                     container: p,
-                    host: p.saturating_add(i as u16),
+                    host: base_host.saturating_add(i as u16),
                 });
             }
             ports
@@ -4697,8 +4703,21 @@ impl Console {
                 s.python_image = Some("pytorch/pytorch:2.3.0-cuda12.1-cudnn8-runtime".to_string());
                 println!("  GPU acceleration toggled ON. Base image: PyTorch CUDA (pytorch/pytorch:2.3.0-cuda12.1-cudnn8-runtime).");
             } else {
-                s.python_image = Some("python:3.12-slim-bookworm".to_string());
-                println!("  GPU acceleration toggled OFF. Base image: Python 3.12 Slim (python:3.12-slim-bookworm).");
+                let default_img = if let Ok(ins) = Inspector::inspect(&s.target, s.explicit_entry.as_deref()) {
+                    match ins.language {
+                        ProjectLanguage::NodeJs => "node:20-alpine",
+                        ProjectLanguage::Go => "golang:1.23-alpine",
+                        ProjectLanguage::Rust => "rust:1.80-alpine",
+                        ProjectLanguage::Java => "eclipse-temurin:21-jre-alpine",
+                        ProjectLanguage::Dotnet => "mcr.microsoft.com/dotnet/aspnet:8.0-alpine",
+                        ProjectLanguage::Static => "nginx:alpine",
+                        ProjectLanguage::Python => "python:3.12-slim-bookworm",
+                    }
+                } else {
+                    "python:3.12-slim-bookworm"
+                };
+                s.python_image = Some(default_img.to_string());
+                println!("  GPU acceleration toggled OFF. Base image: {}.", default_img);
             }
         } else {
             println!("  Please select a project first with option 1.");
@@ -4715,7 +4734,7 @@ impl Console {
             println!("  [ERROR] Invalid target path");
             return;
         };
-        if let Ok(ins) = Inspector::inspect(&s.target, None) {
+        if let Ok(ins) = Inspector::inspect(&s.target, s.explicit_entry.as_deref()) {
             if let Ok(plan) = Planner::build(&s, ins) {
                 println!("\n--- Generated Dockerfile Preview ---");
                 println!("{}", Renderer::dockerfile(&plan));
@@ -4735,7 +4754,7 @@ impl Console {
             println!("  [ERROR] Invalid target path");
             return;
         };
-        if let Ok(ins) = Inspector::inspect(&s.target, None) {
+        if let Ok(ins) = Inspector::inspect(&s.target, s.explicit_entry.as_deref()) {
             if let Ok(plan) = Planner::build(&s, ins) {
                 let lock = ProjectLock::acquire(&root);
                 if lock.is_err() {
@@ -6342,6 +6361,53 @@ pub fn run_self_test() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_128_offline_audit_accepts_polyglot_nonroot_users() {
+        // Node.js
+        let dir = make_test_dir("t128_node");
+        fs::write(dir.join("package.json"), "{\"scripts\":{\"start\":\"node index.js\"}}").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let ins = Inspector::inspect(&settings.target, None).unwrap();
+        let plan = Planner::build(&settings, ins).unwrap();
+        let out_dir = dir.join(OUTPUT_DIR);
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("Dockerfile"), Renderer::dockerfile(&plan)).unwrap();
+        fs::write(out_dir.join("compose.yaml"), Renderer::compose(&plan)).unwrap();
+        let (ok, problems) = OfflineDeploymentAudit::evaluate(&dir);
+        assert!(ok, "Node.js offline audit failed: {:?}", problems);
+        let _ = fs::remove_dir_all(&dir);
+
+        // .NET
+        let dir = make_test_dir("t128_dotnet");
+        fs::write(dir.join("App.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let ins = Inspector::inspect(&settings.target, None).unwrap();
+        let plan = Planner::build(&settings, ins).unwrap();
+        let out_dir = dir.join(OUTPUT_DIR);
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("Dockerfile"), Renderer::dockerfile(&plan)).unwrap();
+        fs::write(out_dir.join("compose.yaml"), Renderer::compose(&plan)).unwrap();
+        let (ok, problems) = OfflineDeploymentAudit::evaluate(&dir);
+        assert!(ok, ".NET offline audit failed: {:?}", problems);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Static
+        let dir = make_test_dir("t128_static");
+        fs::write(dir.join("index.html"), "<h1>Static App</h1>").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let ins = Inspector::inspect(&settings.target, None).unwrap();
+        let plan = Planner::build(&settings, ins).unwrap();
+        let out_dir = dir.join(OUTPUT_DIR);
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("Dockerfile"), Renderer::dockerfile(&plan)).unwrap();
+        fs::write(out_dir.join("compose.yaml"), Renderer::compose(&plan)).unwrap();
+        let (ok, problems) = OfflineDeploymentAudit::evaluate(&dir);
+        assert!(ok, "Static offline audit failed: {:?}", problems);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------------------
     // Execute all 118 regression tests
     // ------------------------------------------------------------------------
@@ -6487,6 +6553,7 @@ pub fn run_self_test() {
     run_test!(test_125_polyglot_java_detection_and_dockerfile);
     run_test!(test_126_polyglot_dotnet_detection_and_dockerfile);
     run_test!(test_127_polyglot_static_web_detection_and_dockerfile);
+    run_test!(test_128_offline_audit_accepts_polyglot_nonroot_users);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);

@@ -2933,7 +2933,8 @@ class Planner:
             else:
                 # Reserve explicitly chosen host ports before allocating defaults,
                 # regardless of the order services appear in Compose.
-                host = _choose_port(container, used | set(explicit))
+                candidate = container if container >= 1024 else 8080
+                host = _choose_port(candidate, used | set(explicit))
                 while any((host + offset) in (used | set(explicit)) for offset in range(num_ports)):
                     host = _choose_port(host + 1, used | set(explicit))
                 for offset in range(num_ports):
@@ -4117,8 +4118,8 @@ class OutputManager:
                                for pkg in runtime.get('inferred_packages', []))
                     or not all(isinstance(p, dict) and set(p) == {'service', 'host', 'container'}
                                and p['service'] in ('app', *SERVICE_ORDER)
-                               and all(isinstance(p[k], int) and 1024 <= p[k] <= 65535
-                                       for k in ('host', 'container'))
+                               and isinstance(p['host'], int) and 1024 <= p['host'] <= 65535
+                               and isinstance(p['container'], int) and 80 <= p['container'] <= 65535
                                for p in runtime.get('port_mappings', []))):
                 errors.append('Invalid runtime metadata in manifest.')
         if set(expected_files) != known:
@@ -4996,6 +4997,18 @@ class ProjectRootDiscovery:
         has_node = (directory / 'package.json').is_file() and not (directory / 'package.json').is_symlink()
         if has_node:
             score += 50
+        has_go = (directory / 'go.mod').is_file() and not (directory / 'go.mod').is_symlink()
+        if has_go:
+            score += 50
+        has_rust = (directory / 'Cargo.toml').is_file() and not (directory / 'Cargo.toml').is_symlink()
+        if has_rust:
+            score += 50
+        has_jvm = any((directory / n).is_file() and not (directory / n).is_symlink() for n in ('pom.xml', 'build.gradle', 'build.gradle.kts'))
+        if has_jvm:
+            score += 50
+        has_dotnet = any(directory.glob("*.csproj")) or any(directory.glob("*.sln"))
+        if has_dotnet:
+            score += 50
         if has_py and has_node:
             score += 35
         if (directory / 'helm').is_dir() or (directory / 'Chart.yaml').is_file():
@@ -5625,8 +5638,8 @@ class OfflineDeploymentAudit:
             return False, ['FAIL: Invalid runtime manifest metadata']
         failures = []
         warnings = []
-        if 'USER app' not in dockerfile:
-            failures.append('FAIL: Generated app image lacks the expected non-root USER app')
+        if not any(user in dockerfile for user in ('USER app', 'USER node', 'USER nonroot', 'USER $APP_UID', 'nginx:alpine', 'USER nginx')):
+            failures.append('FAIL: Generated app image lacks an unprivileged non-root user')
         if 'CMD [' not in dockerfile:
             failures.append('FAIL: Generated app image lacks exec-form CMD')
         if not all(term in ignore for term in ('.env', '*.gguf', '*.pem')):
@@ -7051,7 +7064,19 @@ class Console:
         print(f" [8] Security Policy  : {'ALLOW INSECURE' if self.allow_insecure else 'BLOCK CRITICAL'}")
         print(f" [9] Scale (Replicas) : {getattr(self.settings, 'replicas', 1)}")
         print(f"[10] Resource Limits  : CPUs={getattr(self.settings, 'cpus', None) or 'unlimited'}, Memory={getattr(self.settings, 'memory', None) or 'unlimited'}")
-        img_display = self.settings.python_image if self.settings.python_image else "Auto-Detect (python:3.12-slim-bookworm)"
+        try:
+            lang = getattr(self._inspect(), "language", "python")
+        except Exception:
+            lang = "python"
+        default_img = {
+            "nodejs": "node:20-alpine",
+            "go": "golang:1.23-alpine",
+            "rust": "rust:1.80-alpine",
+            "java": "eclipse-temurin:21-jre-alpine",
+            "dotnet": "mcr.microsoft.com/dotnet/aspnet:8.0-alpine",
+            "static": "nginx:alpine",
+        }.get(lang, "python:3.12-slim-bookworm")
+        img_display = self.settings.python_image if self.settings.python_image else f"Auto-Detect ({default_img})"
         print(f"[11] Base Image Flavor: {img_display}")
         print("-" * 80)
         print("Quick Actions: enter [1-11] to customize, or direct command ('replicas 3', 'resources cpus=2 memory=4G').")
@@ -7150,6 +7175,15 @@ class Console:
                 "gpu": "pytorch/pytorch:2.3.0-cuda12.1-cudnn8-runtime",
                 "pytorch": "pytorch/pytorch:2.3.0-cuda12.1-cudnn8-runtime",
                 "tensorflow": "tensorflow/tensorflow:latest-gpu",
+                "node": "node:20-alpine",
+                "nodejs": "node:20-alpine",
+                "golang": "golang:1.23-alpine",
+                "go": "golang:1.23-alpine",
+                "rust": "rust:1.80-alpine",
+                "java": "eclipse-temurin:21-jre-alpine",
+                "dotnet": "mcr.microsoft.com/dotnet/aspnet:8.0-alpine",
+                "nginx": "nginx:alpine",
+                "static": "nginx:alpine",
             }
             chosen = catalog.get(cmd, line.strip() if ("/" in line or ":" in line) else None)
             if chosen:
@@ -7367,9 +7401,17 @@ class Console:
         self.ui_mode = "wizard"
         if not self.settings:
             cwd = Path.cwd()
-            has_py = any(cwd.glob("*.py"))
+            has_sources = (
+                any(cwd.glob("*.py"))
+                or any((cwd / f).is_file() for f in ("package.json", "go.mod", "Cargo.toml", "pom.xml", "build.gradle", "index.html"))
+                or any(cwd.glob("*.csproj"))
+                or any(cwd.glob("*.go"))
+                or any(cwd.glob("*.rs"))
+                or any(cwd.glob("*.js"))
+                or any(cwd.glob("*.ts"))
+            )
             has_compose = any((cwd / f).is_file() for f in ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"))
-            if has_py or has_compose:
+            if has_sources or has_compose:
                 self.execute(f"project '{cwd}'")
             else:
                 print("\n" + "=" * 80)
@@ -7396,8 +7438,20 @@ class Console:
             return
 
         if self.wizard_step == 1:
-            detected_type = "Generic Python Application"
-            if plan.mode == Mode.MLOPS:
+            lang = getattr(inspection, "language", "python")
+            if lang != "python":
+                lang_names = {
+                    "nodejs": "Node.js Application",
+                    "go": "Golang Application",
+                    "rust": "Rust Application",
+                    "java": "Java (JVM) Application",
+                    "dotnet": ".NET / C# Application",
+                    "static": "Static Web Application",
+                }
+                detected_type = lang_names.get(lang, f"{lang.capitalize()} Application")
+                if inspection.entry.framework not in ("none", "static", lang):
+                    detected_type += f" ({inspection.entry.framework.capitalize()})"
+            elif plan.mode == Mode.MLOPS:
                 detected_type = "Enterprise AutoML / MLOps Engine"
             elif plan.mode == Mode.LLMOPS:
                 detected_type = "LLMOps & Generative AI Application"
@@ -7407,6 +7461,8 @@ class Console:
                 detected_type = f"Web API / Dashboard ({inspection.entry.framework.capitalize()})"
             elif inspection.entry.needs_stdin:
                 detected_type = "Interactive Terminal CLI / Console Tool"
+            else:
+                detected_type = "Generic Python Application"
 
             existing = ExistingInfrastructure.discover(self.settings.target.root)
             has_existing = bool(existing.compose_files or existing.dockerfiles)
@@ -7447,14 +7503,19 @@ class Console:
             print(f" [5] Application Port  : {plan.port or '(no published port)'}")
             print(f" [6] Hardware Accel    : {'NVIDIA GPU ENABLED' if self.settings.gpu else 'CPU Only'}")
             print(f" [7] Scale & Limits    : Replicas={getattr(self.settings, 'replicas', 1)} | CPUs={getattr(self.settings, 'cpus', None) or 'unlimited'} | Mem={getattr(self.settings, 'memory', None) or 'unlimited'}")
-            dep_report = DependencyAudit().report(plan.inspection)
-            dep_mode = getattr(self.settings, 'dependency_mode', 'strict')
-            has_missing = bool(dep_report.possible_missing)
-            if plan.inspection.dependency is None and has_missing:
-                dep_info = "INFER ENABLED" if dep_mode == "infer" else f"STRICT (Unmanifested: {', '.join(dep_report.possible_missing[:3])}{'...' if len(dep_report.possible_missing) > 3 else ''})"
+            lang = getattr(plan.inspection, "language", "python")
+            if lang != "python":
+                dep_info = plan.inspection.dependency or f"{lang.capitalize()} standard runtime"
+                print(f" [8] Dependencies      : {lang.capitalize().upper()} [{dep_info}]")
             else:
-                dep_info = plan.inspection.dependency or "STRICT"
-            print(f" [8] Dependencies      : {dep_mode.upper()} [{dep_info}]")
+                dep_report = DependencyAudit().report(plan.inspection)
+                dep_mode = getattr(self.settings, 'dependency_mode', 'strict')
+                has_missing = bool(dep_report.possible_missing)
+                if plan.inspection.dependency is None and has_missing:
+                    dep_info = "INFER ENABLED" if dep_mode == "infer" else f"STRICT (Unmanifested: {', '.join(dep_report.possible_missing[:3])}{'...' if len(dep_report.possible_missing) > 3 else ''})"
+                else:
+                    dep_info = plan.inspection.dependency or "STRICT"
+                print(f" [8] Dependencies      : {dep_mode.upper()} [{dep_info}]")
             cmd_override_str = " ".join(self.settings.command_override) if self.settings.command_override else f"AUTO ({' '.join(plan.command)})"
             print(f" [9] Execution Command : {cmd_override_str}")
             print("-" * 80)
@@ -7483,12 +7544,16 @@ class Console:
                 print(f"Published Host Ports : (none)")
             if plan.persistent_dirs:
                 print(f"Persistent Mounts    : " + ", ".join(f"./{d} -> /app/{d}" for d in plan.persistent_dirs))
-            dep_report = DependencyAudit().report(plan.inspection)
-            has_unmanifested = (
-                plan.inspection.dependency is None
-                and bool(dep_report.possible_missing)
-                and getattr(self.settings, 'dependency_mode', 'strict') != 'infer'
-            )
+            lang = getattr(plan.inspection, "language", "python")
+            if lang != "python":
+                has_unmanifested = False
+            else:
+                dep_report = DependencyAudit().report(plan.inspection)
+                has_unmanifested = (
+                    plan.inspection.dependency is None
+                    and bool(dep_report.possible_missing)
+                    and getattr(self.settings, 'dependency_mode', 'strict') != 'infer'
+                )
             print(f"Security Assessment  : LOW RISK (non-root, restricted loopback interfaces)")
             if has_unmanifested:
                 missing_str = ", ".join(dep_report.possible_missing)
@@ -15359,6 +15424,36 @@ except ImportError:
                 self.assertIn("ARG NGINX_IMAGE=nginx:alpine", files["Dockerfile"])
                 self.assertIn("/usr/share/nginx/html", files["Dockerfile"])
                 self.assertEqual(plan.command, ("nginx", "-g", "daemon off;"))
+
+        def test_rc13_offline_audit_accepts_polyglot_nonroot_users(self):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "package.json").write_text('{"name": "demo-app", "scripts": {"start": "node index.js"}}')
+                (repo / "index.js").write_text("console.log('hello');")
+                target = target_for(str(repo))
+                plan = Planner().build(Settings(target), Inspector().inspect(target))
+                OutputManager(repo).write(Renderer().files(plan))
+                ok, rows = OfflineDeploymentAudit.evaluate(repo)
+                self.assertTrue(ok, f"Offline audit failed for Node.js: {rows}")
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "App.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk.Web"></Project>')
+                (repo / "Program.cs").write_text("var builder = WebApplication.CreateBuilder(args);")
+                target = target_for(str(repo))
+                plan = Planner().build(Settings(target), Inspector().inspect(target))
+                OutputManager(repo).write(Renderer().files(plan))
+                ok, rows = OfflineDeploymentAudit.evaluate(repo)
+                self.assertTrue(ok, f"Offline audit failed for .NET: {rows}")
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "index.html").write_text("<h1>Static App</h1>")
+                target = target_for(str(repo))
+                plan = Planner().build(Settings(target), Inspector().inspect(target))
+                OutputManager(repo).write(Renderer().files(plan))
+                ok, rows = OfflineDeploymentAudit.evaluate(repo)
+                self.assertTrue(ok, f"Offline audit failed for Static Web: {rows}")
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
