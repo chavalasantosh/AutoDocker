@@ -61,7 +61,7 @@ SKIP_DIRS = frozenset({
 })
 SKIP_FILES = frozenset({"setup.py", "conftest.py", "opsforge.py", "auto_docker.py"})
 MODES = ("auto", "base", "mlops", "llmops", "genaiops")
-SERVICE_ORDER = ("mlflow", "ollama", "redis", "prometheus", "grafana")
+SERVICE_ORDER = ("mlflow", "ollama", "redis", "postgres", "prometheus", "grafana")
 EXECUTION_KINDS = ("auto", "web", "batch", "interactive")
 MIN_PYTHON_VERSION = (3, 10)
 
@@ -2807,6 +2807,119 @@ class AcceleratorPolicy:
 
 # ---------- Workload planning ----------
 
+SYSTEM_LIBS_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    # pkg_or_import: (debian_build, debian_runtime, alpine_build, alpine_runtime)
+    "psycopg2": (("libpq-dev", "gcc"), ("libpq5",), ("postgresql-dev", "gcc", "musl-dev"), ("libpq",)),
+    "psycopg2-binary": (("libpq-dev", "gcc"), ("libpq5",), ("postgresql-dev", "gcc", "musl-dev"), ("libpq",)),
+    "psycopg": (("libpq-dev", "gcc"), ("libpq5",), ("postgresql-dev", "gcc", "musl-dev"), ("libpq",)),
+    "cv2": ((), ("libgl1", "libglib2.0-0"), (), ("mesa-gl", "glib")),
+    "opencv-python": ((), ("libgl1", "libglib2.0-0"), (), ("mesa-gl", "glib")),
+    "opencv-python-headless": ((), ("libgl1", "libglib2.0-0"), (), ("mesa-gl", "glib")),
+    "pytesseract": ((), ("tesseract-ocr",), (), ("tesseract-ocr",)),
+    "pdf2image": ((), ("poppler-utils",), (), ("poppler-utils",)),
+    "weasyprint": ((), ("libpango-1.0-0", "libpangoft2-1.0-0", "libgdk-pixbuf-2.0-0", "shared-mime-info"), (), ("pango", "gdk-pixbuf")),
+    "lxml": (("libxml2-dev", "libxslt1-dev", "gcc"), ("libxml2", "libxslt1.1"), ("libxml2-dev", "libxslt-dev", "gcc", "musl-dev"), ("libxml2", "libxslt")),
+    "pil": (("libjpeg62-turbo-dev", "zlib1g-dev"), ("libjpeg62-turbo", "zlib1g"), ("jpeg-dev", "zlib-dev"), ("jpeg", "zlib")),
+    "pillow": (("libjpeg62-turbo-dev", "zlib1g-dev"), ("libjpeg62-turbo", "zlib1g"), ("jpeg-dev", "zlib-dev"), ("jpeg", "zlib")),
+    "cryptography": (("libffi-dev", "libssl-dev", "gcc"), (), ("libffi-dev", "openssl-dev", "gcc", "musl-dev"), ()),
+    "bcrypt": (("libffi-dev", "gcc"), (), ("libffi-dev", "gcc", "musl-dev"), ()),
+    "pyodbc": (("unixodbc-dev", "gcc", "g++"), ("unixodbc",), ("unixodbc-dev", "gcc", "g++"), ("unixodbc",)),
+    "moviepy": ((), ("ffmpeg",), (), ("ffmpeg",)),
+    "pydub": ((), ("ffmpeg",), (), ("ffmpeg",)),
+    "whisper": ((), ("ffmpeg",), (), ("ffmpeg",)),
+    "openai-whisper": ((), ("ffmpeg",), (), ("ffmpeg",)),
+    "cairosvg": ((), ("libcairo2",), (), ("cairo",)),
+    "pycairo": (("libcairo2-dev", "pkg-config", "gcc"), ("libcairo2",), ("cairo-dev", "pkgconfig", "gcc", "musl-dev"), ("cairo",)),
+    "magic": ((), ("libmagic1",), (), ("file",)),
+    "python-magic": ((), ("libmagic1",), (), ("file",)),
+}
+
+
+def _infer_system_libs(inspection: Inspection, inferred_packages: tuple[str, ...], base_image: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Deterministically infer minimal OS build and runtime libraries for Python native extensions."""
+    if "distroless" in base_image or "chainguard" in base_image:
+        return (), ()
+    tokens: set[str] = set()
+    for imp in getattr(inspection.entry, "imports", ()):
+        tokens.add(imp.lower().replace("_", "-"))
+        tokens.add(imp.lower())
+    for pkg in inferred_packages:
+        tokens.add(pkg.lower().replace("_", "-"))
+    dep = inspection.dependency
+    if dep and (inspection.root / dep).is_file():
+        try:
+            text = (inspection.root / dep).read_text(encoding="utf-8", errors="replace")[:100_000].lower()
+            for key in SYSTEM_LIBS_MAP:
+                if re.search(rf"(?<![a-z0-9_-]){re.escape(key)}(?![a-z0-9_-])", text):
+                    tokens.add(key)
+        except OSError:
+            pass
+
+    is_alpine = "alpine" in base_image
+    build_pkgs: set[str] = set()
+    runtime_pkgs: set[str] = set()
+    for tok in tokens:
+        entry = SYSTEM_LIBS_MAP.get(tok)
+        if entry:
+            deb_b, deb_r, alp_b, alp_r = entry
+            if is_alpine:
+                build_pkgs.update(alp_b)
+                runtime_pkgs.update(alp_r)
+            else:
+                build_pkgs.update(deb_b)
+                runtime_pkgs.update(deb_r)
+    return tuple(sorted(build_pkgs)), tuple(sorted(runtime_pkgs))
+
+
+def _backend_serves_frontend(root: Path, entry_path: str, frontend_dir: str, frontend_dist: str) -> bool:
+    """Return True if the backend entrypoint appears to mount/serve the compiled frontend bundle."""
+    p = root / entry_path
+    if not p.is_file():
+        return False
+    try:
+        txt = p.read_text(encoding="utf-8", errors="replace")[:100_000]
+    except OSError:
+        return False
+    markers = (
+        f"{frontend_dir}/{frontend_dist}",
+        "StaticFiles",
+        "send_from_directory",
+        "http.FileServer",
+        "UseStaticFiles",
+        "ServeDir",
+    )
+    return any(m in txt for m in markers)
+
+
+def _needs_postgres(inspection: Inspection) -> bool:
+    """Detect PostgreSQL driver usage from AST imports or primary manifest."""
+    pg_tokens = {"psycopg2", "psycopg2-binary", "psycopg", "asyncpg", "npgsql"}
+    for imp in getattr(inspection.entry, "imports", ()):
+        if imp.lower().replace("_", "-") in pg_tokens:
+            return True
+    dep = inspection.dependency
+    if dep and (inspection.root / dep).is_file():
+        try:
+            txt = (inspection.root / dep).read_text(encoding="utf-8", errors="replace")[:100_000].lower()
+            for tok in ("psycopg2", "psycopg", "asyncpg", "gorm.io/driver/postgres", "npgsql", "\"pg\""):
+                if tok in txt:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def _detect_node_pm(folder: Path) -> str:
+    """Detect Node.js/JS package manager from lockfiles."""
+    if (folder / "pnpm-lock.yaml").is_file():
+        return "pnpm"
+    if (folder / "yarn.lock").is_file():
+        return "yarn"
+    if (folder / "bun.lockb").is_file() or (folder / "bun.lock").is_file():
+        return "bun"
+    return "npm"
+
+
 def _resolve_python_module_target(root: Path, entry_rel: str, imports: frozenset[str] | set[str] = frozenset()) -> tuple[str, str]:
     """Resolve (app_dir, dotted_module) for a Python entrypoint.
 
@@ -2843,6 +2956,8 @@ class Planner:
             Mode.LLMOPS: ("mlflow", "ollama"),
             Mode.GENAI: ("mlflow", "ollama", "redis"),
         }[mode]
+        if settings.services_override is None and _needs_postgres(inspection) and "postgres" not in preset_services:
+            preset_services = tuple(s for s in SERVICE_ORDER if s in (*preset_services, "postgres"))
         services = preset_services if settings.services_override is None else settings.services_override
         if any(name not in SERVICE_ORDER for name in services):
             raise OpsError("Unsupported optional service in configuration.")
@@ -2881,6 +2996,7 @@ class Planner:
         app_var = getattr(inspection.entry, "app_var", "app") or "app"
 
         if lang == "nodejs":
+            node_pm = _detect_node_pm(inspection.root)
             pkg_file = inspection.root / "package.json"
             if pkg_file.is_file():
                 try:
@@ -2890,19 +3006,24 @@ class Planner:
                 scripts = pkg_data.get("scripts", {}) if isinstance(pkg_data, dict) else {}
                 scripts = scripts if isinstance(scripts, dict) else {}
                 if "start" in scripts:
-                    command = ("npm", "start")
+                    command = ("bun", "run", "start") if node_pm == "bun" else (node_pm, "start")
                 elif "preview" in scripts:
-                    command = ("npm", "run", "preview", "--", "--host", "0.0.0.0", "--port", str(port or 5173))
+                    if node_pm == "yarn":
+                        command = ("yarn", "preview", "--host", "0.0.0.0", "--port", str(port or 5173))
+                    elif node_pm == "bun":
+                        command = ("bun", "run", "preview", "--host", "0.0.0.0", "--port", str(port or 5173))
+                    else:
+                        command = (node_pm, "run", "preview", "--", "--host", "0.0.0.0", "--port", str(port or 5173))
                 elif "serve" in scripts:
-                    command = ("npm", "run", "serve")
+                    command = (node_pm, "serve") if node_pm == "yarn" else (node_pm, "run", "serve")
                 elif isinstance(pkg_data.get("main"), str) and (inspection.root / pkg_data["main"]).is_file():
-                    command = ("node", pkg_data["main"])
+                    command = ("bun" if node_pm == "bun" else "node", pkg_data["main"])
                 elif (inspection.root / entry).is_file() and entry != "package.json":
-                    command = ("node", entry)
+                    command = ("bun" if node_pm == "bun" else "node", entry)
                 else:
-                    command = ("npm", "start")
+                    command = ("bun", "run", "start") if node_pm == "bun" else (node_pm, "start")
             else:
-                command = ("node", entry)
+                command = ("bun" if node_pm == "bun" else "node", entry)
         elif lang == "go":
             command = ("/app/app",)
         elif lang == "rust":
@@ -2939,7 +3060,7 @@ class Planner:
         if settings.python_image:
             image = settings.python_image
         elif lang == "nodejs":
-            image = "node:20-alpine"
+            image = "oven/bun:1-alpine" if _detect_node_pm(inspection.root) == "bun" else "node:20-alpine"
         elif lang == "go":
             image = "golang:1.23-alpine"
         elif lang == "rust":
@@ -3030,7 +3151,16 @@ class Planner:
         warnings.append("Infrastructure is a local-development baseline, not a production-hardened deployment.")
         ports: list[PublishedPort] = []
         used: set[int] = set()
-        specs = ([('app', port)] if port is not None else []) + [
+        standalone_fe = bool(
+            lang not in ("nodejs", "static")
+            and getattr(inspection, "frontend_dir", None)
+            and kind == "web"
+            and port is not None
+            and not _backend_serves_frontend(inspection.root, inspection.entry.path, inspection.frontend_dir, inspection.frontend_dist)
+        )
+        specs = ([('app', port)] if port is not None else []) + (
+            [('frontend', 80)] if standalone_fe else []
+        ) + [
             (name, container) for name, container in (
                 ('mlflow', 5000),
                 ('ollama', 11434),
@@ -3139,14 +3269,30 @@ class Renderer:
             and re.fullmatch(r"[A-Za-z0-9_.-]+", i.frontend_dir)
             and re.fullmatch(r"[A-Za-z0-9_.-]+", i.frontend_dist)
         ):
+            fe_pm = _detect_node_pm(i.root / i.frontend_dir)
+            if fe_pm == "pnpm":
+                fe_install = f"COPY {i.frontend_dir}/package.json {i.frontend_dir}/pnpm-lock.yaml* ./\nRUN corepack enable && (pnpm install --frozen-lockfile || pnpm install)\n"
+                fe_build_cmd = "RUN pnpm run build\n\n"
+                fe_base_img = "node:20-alpine"
+            elif fe_pm == "yarn":
+                fe_install = f"COPY {i.frontend_dir}/package.json {i.frontend_dir}/yarn.lock* ./\nRUN corepack enable && (yarn install --frozen-lockfile || yarn install)\n"
+                fe_build_cmd = "RUN yarn build\n\n"
+                fe_base_img = "node:20-alpine"
+            elif fe_pm == "bun":
+                fe_install = f"COPY {i.frontend_dir}/package.json {i.frontend_dir}/bun.lock* ./\nRUN bun install --frozen-lockfile || bun install\n"
+                fe_build_cmd = "RUN bun run build\n\n"
+                fe_base_img = "oven/bun:1-alpine"
+            else:
+                fe_install = f"COPY {i.frontend_dir}/package*.json ./\nRUN npm ci || npm install\n"
+                fe_build_cmd = "RUN npm run build\n\n"
+                fe_base_img = "node:20-alpine"
             fe_stage = (
-                f"# Full-stack monorepo: build {i.frontend_dir}/ assets in isolated Node stage\n"
-                "FROM node:20-alpine AS frontend-builder\n"
+                f"# Full-stack monorepo: build {i.frontend_dir}/ assets in isolated {fe_pm} stage\n"
+                f"FROM {fe_base_img} AS frontend-builder\n"
                 "WORKDIR /frontend\n"
-                f"COPY {i.frontend_dir}/package*.json ./\n"
-                "RUN npm ci || npm install\n"
+                f"{fe_install}"
                 f"COPY {i.frontend_dir}/ ./\n"
-                "RUN npm run build\n\n"
+                f"{fe_build_cmd}"
             )
             fe_copy_app = f"COPY --from=frontend-builder --chown=app:app /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
             fe_copy_nonroot = f"COPY --from=frontend-builder /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
@@ -3154,21 +3300,44 @@ class Renderer:
 
         if lang == "nodejs":
             has_pkg = (i.root / "package.json").is_file()
+            node_pm = _detect_node_pm(i.root)
             if has_pkg:
+                if node_pm == "pnpm":
+                    pm_copy = "COPY package.json pnpm-lock.yaml* ./\n"
+                    pm_install = "RUN corepack enable && (pnpm install --frozen-lockfile || pnpm install)\n"
+                    pm_build = "RUN if grep -q '\"build\":' package.json; then pnpm run build; fi\n\n"
+                    rt_prep = "RUN corepack enable\n"
+                elif node_pm == "yarn":
+                    pm_copy = "COPY package.json yarn.lock* ./\n"
+                    pm_install = "RUN corepack enable && (yarn install --frozen-lockfile || yarn install)\n"
+                    pm_build = "RUN if grep -q '\"build\":' package.json; then yarn build; fi\n\n"
+                    rt_prep = "RUN corepack enable\n"
+                elif node_pm == "bun":
+                    pm_copy = "COPY package.json bun.lock* ./\n"
+                    pm_install = "RUN bun install --frozen-lockfile || bun install\n"
+                    pm_build = "RUN if grep -q '\"build\":' package.json; then bun run build; fi\n\n"
+                    rt_prep = ""
+                else:
+                    pm_copy = "COPY package*.json ./\n"
+                    pm_install = "RUN npm ci || npm install\n"
+                    pm_build = "RUN if grep -q '\"build\":' package.json; then npm run build --if-present; fi\n\n"
+                    rt_prep = ""
+                rt_user = "bun" if node_pm == "bun" else "node"
                 dockerfile = (
                     "# syntax=docker/dockerfile:1\n"
                     f"ARG NODE_IMAGE={base}\n"
                     "FROM ${NODE_IMAGE} AS builder\n"
                     "WORKDIR /build\n"
-                    "COPY package*.json ./\n"
-                    "RUN npm ci || npm install\n"
+                    f"{pm_copy}"
+                    f"{pm_install}"
                     "COPY . .\n"
-                    "RUN if grep -q '\"build\":' package.json; then npm run build --if-present; fi\n\n"
+                    f"{pm_build}"
                     "FROM ${NODE_IMAGE} AS runtime\n"
                     "ENV NODE_ENV=production\n"
+                    f"{rt_prep}"
                     "WORKDIR /app\n"
-                    "COPY --from=builder --chown=node:node /build /app\n"
-                    "USER node\n"
+                    f"COPY --from=builder --chown={rt_user}:{rt_user} /build /app\n"
+                    f"USER {rt_user}\n"
                     f"{expose}"
                     f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
                 )
@@ -3287,9 +3456,38 @@ class Renderer:
                 setup = ("COPY . /build\n"
                          f"RUN /opt/venv/bin/python -m pip install --no-cache-dir -r {quoted_req}")
             elif req_name in ("pyproject.toml", "setup.py", "setup.cfg"):
-                install_target = "." if req_parent in ("", ".") else shlex.quote(f"./{req_parent}")
-                setup = ("COPY . /build\n"
-                         f"RUN /opt/venv/bin/python -m pip install --no-cache-dir {install_target}")
+                req_dir_abs = i.root if req_parent in ("", ".") else (i.root / req_parent)
+                cd_prefix = f"cd {shlex.quote(req_parent)} && " if req_parent not in ("", ".") else ""
+                has_uv_lock = req_name == "pyproject.toml" and (req_dir_abs / "uv.lock").is_file()
+                has_poetry = False
+                if req_name == "pyproject.toml":
+                    if (req_dir_abs / "poetry.lock").is_file():
+                        has_poetry = True
+                    else:
+                        try:
+                            pyproj_txt = (req_dir_abs / "pyproject.toml").read_text(encoding="utf-8", errors="replace")[:50_000]
+                            if "[tool.poetry]" in pyproj_txt:
+                                has_poetry = True
+                        except OSError:
+                            pass
+                if has_uv_lock:
+                    setup = (
+                        "COPY . /build\n"
+                        "RUN /opt/venv/bin/python -m pip install --no-cache-dir uv && "
+                        f"{cd_prefix}/opt/venv/bin/uv export --frozen --no-dev --no-emit-project -o /tmp/req.txt && "
+                        "/opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/req.txt"
+                    )
+                elif has_poetry:
+                    setup = (
+                        "COPY . /build\n"
+                        "RUN /opt/venv/bin/python -m pip install --no-cache-dir poetry poetry-plugin-export && "
+                        f"{cd_prefix}/opt/venv/bin/poetry export --without-hashes --only main -f requirements.txt -o /tmp/req.txt && "
+                        "/opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/req.txt"
+                    )
+                else:
+                    install_target = "." if req_parent in ("", ".") else shlex.quote(f"./{req_parent}")
+                    setup = ("COPY . /build\n"
+                             f"RUN /opt/venv/bin/python -m pip install --no-cache-dir {install_target}")
             elif req_name == "Pipfile":
                 cd_prefix = f"cd {shlex.quote(req_parent)} && " if req_parent not in ("", ".") else ""
                 setup = ("COPY . /build\n"
@@ -3325,6 +3523,19 @@ class Renderer:
                 if app_dir not in ("", ".") and re.fullmatch(r"[A-Za-z0-9_./-]+", app_dir)
                 else "/app"
             )
+            sys_build, sys_runtime = _infer_system_libs(i, plan.inferred_packages, base)
+            sys_build_cmd = ""
+            sys_runtime_cmd = ""
+            if sys_build:
+                if "alpine" in base:
+                    sys_build_cmd = f"RUN apk add --no-cache {' '.join(sys_build)}\n"
+                else:
+                    sys_build_cmd = f"RUN apt-get update && apt-get install -y --no-install-recommends {' '.join(sys_build)} && rm -rf /var/lib/apt/lists/*\n"
+            if sys_runtime:
+                if "alpine" in base:
+                    sys_runtime_cmd = f"RUN apk add --no-cache {' '.join(sys_runtime)}\n"
+                else:
+                    sys_runtime_cmd = f"RUN apt-get update && apt-get install -y --no-install-recommends {' '.join(sys_runtime)} && rm -rf /var/lib/apt/lists/*\n"
             dockerfile = (
                 f"# syntax=docker/dockerfile:1\n"
                 f"ARG PYTHON_IMAGE={base}\n"
@@ -3332,11 +3543,13 @@ class Renderer:
                 "FROM ${PYTHON_IMAGE} AS builder\n"
                 "ENV PIP_DISABLE_PIP_VERSION_CHECK=1\n"
                 "WORKDIR /build\n"
+                f"{sys_build_cmd}"
                 "RUN python -m venv /opt/venv\n"
                 f"{setup}\n\n"
                 "FROM ${PYTHON_IMAGE} AS runtime\n"
                 f"ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH={pythonpath_val} PATH=/opt/venv/bin:$PATH\n"
                 "WORKDIR /app\n"
+                f"{sys_runtime_cmd}"
                 + (
                     "RUN addgroup -S app && adduser -S app -G app && chown app:app /app\n"
                     "ENV HOME=/home/app\n"
@@ -3427,6 +3640,8 @@ class Renderer:
             env["OLLAMA_HOST"] = "http://ollama:11434"
         if "redis" in plan.services:
             env["REDIS_URL"] = "redis://redis:6379/0"
+        if "postgres" in plan.services:
+            env["DATABASE_URL"] = "postgresql://app:${POSTGRES_PASSWORD:-autodocker_dev_only}@postgres:5432/app"
         if "prometheus" in plan.services:
             env["PROMETHEUS_MULTIPROC_DIR"] = "/tmp"
 
@@ -3443,7 +3658,7 @@ class Renderer:
         if deploy:
             app["deploy"] = deploy
 
-        backend_deps = [s for s in plan.services if s in ("mlflow", "ollama", "redis")]
+        backend_deps = [s for s in plan.services if s in ("mlflow", "ollama", "redis", "postgres")]
         if backend_deps:
             app["depends_on"] = {
                 service: {"condition": "service_healthy"}
@@ -3503,6 +3718,35 @@ class Renderer:
                 },
             }
             volumes["redis-data"] = None
+        if "postgres" in plan.services:
+            composition["services"]["postgres"] = {
+                "image": service_images.get('postgres', 'postgres:16-alpine'),
+                "restart": "unless-stopped",
+                "security_opt": ["no-new-privileges:true"],
+                "environment": {
+                    "POSTGRES_DB": "app",
+                    "POSTGRES_USER": "app",
+                    "POSTGRES_PASSWORD": "${POSTGRES_PASSWORD:-autodocker_dev_only}",
+                },
+                "volumes": ["postgres-data:/var/lib/postgresql/data"],
+                "logging": {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
+                "healthcheck": {
+                    "test": ["CMD-SHELL", "pg_isready -U app -d app"],
+                    "interval": "5s", "timeout": "3s", "retries": 12,
+                    "start_period": "10s",
+                },
+            }
+            volumes["postgres-data"] = None
+        standalone_fe = "frontend" in published and bool(i.frontend_dir)
+        if standalone_fe:
+            fe_port = published["frontend"].host
+            composition["services"]["frontend"] = {
+                "build": {"context": "..", "dockerfile": f"{OUTPUT}/Dockerfile.frontend"},
+                "restart": "unless-stopped",
+                "ports": [f"127.0.0.1:{fe_port}:80"],
+                "depends_on": {"app": {"condition": "service_healthy"}},
+                "logging": {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
+            }
         if "prometheus" in plan.services:
             prom_port = published['prometheus'].host
             prom_svc: dict[str, Any] = {
@@ -3691,6 +3935,32 @@ auto_docker_*.py
             "compose.yaml": "# Generated by Auto Docker 3.0 RC3; localhost-only published ports.\n" + yaml_dump(composition) + "\n",
             "INSTRUCTIONS.txt": notes,
         }
+        if standalone_fe and i.frontend_dir:
+            data["nginx.conf"] = (
+                "server {\n"
+                "    listen 80;\n"
+                "    root /usr/share/nginx/html;\n"
+                "    index index.html;\n"
+                "    location /api/ {\n"
+                f"        proxy_pass http://app:{plan.port or 8000};\n"
+                "        proxy_set_header Host $host;\n"
+                "        proxy_set_header X-Real-IP $remote_addr;\n"
+                "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+                "    }\n"
+                "    location / {\n"
+                "        try_files $uri $uri/ /index.html;\n"
+                "    }\n"
+                "}\n"
+            )
+            data["Dockerfile.frontend"] = (
+                "# syntax=docker/dockerfile:1\n"
+                f"{fe_stage}"
+                "FROM nginx:alpine AS runtime\n"
+                f"COPY {OUTPUT}/nginx.conf /etc/nginx/conf.d/default.conf\n"
+                f"COPY --from=frontend-builder /frontend/{i.frontend_dist} /usr/share/nginx/html\n"
+                "EXPOSE 80\n"
+                'CMD ["nginx", "-g", "daemon off;"]\n'
+            )
         if "prometheus" in plan.services:
             scrape_configs = [
                 '  - job_name: "prometheus"\n'
@@ -4278,15 +4548,20 @@ class OutputManager:
             known = known | {"k8s-deployment.yaml"}
         if "github-ci.yml" in expected_files:
             known = known | {"github-ci.yml"}
+        if "Dockerfile.frontend" in expected_files:
+            known = known | {"Dockerfile.frontend"}
+        if "nginx.conf" in expected_files:
+            known = known | {"nginx.conf"}
         errors: list[str] = []
         runtime = manifest.get('runtime')
+        valid_services = ('app', 'frontend', *SERVICE_ORDER)
         if runtime is not None:
             if (not isinstance(runtime, dict) or not isinstance(runtime.get('services'), list)
-                    or not all(isinstance(x, str) and x in ('app', *SERVICE_ORDER) for x in runtime['services'])
+                    or not all(isinstance(x, str) and x in valid_services for x in runtime['services'])
                     or not isinstance(runtime.get('batch'), bool)
                     or runtime.get('execution_kind', 'batch' if runtime.get('batch') else 'web') not in EXECUTION_KINDS[1:]
                     or not isinstance(runtime.get('ports'), dict)
-                    or not all(isinstance(n, str) and n in ('app', *SERVICE_ORDER)
+                    or not all(isinstance(n, str) and n in valid_services
                                and isinstance(v, int) and 1024 <= v <= 65535
                                for n, v in runtime['ports'].items())
                     or not isinstance(runtime.get('port_mappings', []), list)
@@ -4294,7 +4569,7 @@ class OutputManager:
                     or not all(isinstance(pkg, str) and re.fullmatch(r'[a-zA-Z0-9_.-]+', pkg)
                                for pkg in runtime.get('inferred_packages', []))
                     or not all(isinstance(p, dict) and set(p) == {'service', 'host', 'container'}
-                               and p['service'] in ('app', *SERVICE_ORDER)
+                               and p['service'] in valid_services
                                and isinstance(p['host'], int) and 1024 <= p['host'] <= 65535
                                and isinstance(p['container'], int) and 80 <= p['container'] <= 65535
                                for p in runtime.get('port_mappings', []))):
@@ -5815,7 +6090,7 @@ class OfflineDeploymentAudit:
             return False, ['FAIL: Invalid runtime manifest metadata']
         failures = []
         warnings = []
-        if not any(user in dockerfile for user in ('USER app', 'USER node', 'USER nonroot', 'USER $APP_UID', 'nginx:alpine', 'USER nginx')):
+        if not any(user in dockerfile for user in ('USER app', 'USER node', 'USER bun', 'USER nonroot', 'USER $APP_UID', 'nginx:alpine', 'USER nginx')):
             failures.append('FAIL: Generated app image lacks an unprivileged non-root user')
         if 'CMD [' not in dockerfile:
             failures.append('FAIL: Generated app image lacks exec-form CMD')
@@ -9968,331 +10243,42 @@ class ResourceCleaner:
     def plan_cleanup(
         cls,
         mode: str,
-        target_project: str | None = None,
-        run_id: str | None = None,
-        preserve_volumes: bool = True,
-        resources: list[CleanableResource] | None = None,
-        prefix: list[str] | None = None,
-    ) -> CleanupPlan:
-        """Constructs an explicit cleanup plan adhering to ownership safety rules."""
-        if resources is None:
-            resources = cls.scan(prefix=prefix)
+                elif show_res.returncode != 0:
+                    detail = (show_res.stderr or show_res.stdout or f"exit code {show_res.returncode}").strip()
+                    return False, f"BLOCKED: Failed to determine active Docker context ({detail}).", None
+            except Exception as exc:
+                return False, f"BLOCKED: Failed to determine active Docker context ({exc}).", None
 
-        target_ids = cls.get_project_identifiers(target_project) if target_project else set()
-
-        to_clean_containers: list[CleanableResource] = []
-        to_clean_images: list[CleanableResource] = []
-        to_clean_networks: list[CleanableResource] = []
-        to_clean_volumes: list[CleanableResource] = []
-        protected_volumes: list[CleanableResource] = []
-
-        for r in resources:
-            match = False
-            if mode == "test":
-                if run_id:
-                    match = (
-                        r.labels.get("com.auto_docker.run_id") == run_id
-                        or (target_ids and (r.project in target_ids or r.project == target_project))
-                        or (run_id in r.name)
-                    )
-                else:
-                    match = r.is_test
-            elif mode == "project":
-                if target_ids:
-                    generic_names = {"app", "api", "backend", "tmp", "dev", "test", "src", "bin"}
-                    match = (
-                        (r.project in target_ids)
-                        or any(
-                            r.name == t or (t.lower() not in generic_names and len(t) > 3 and (r.name.startswith(f"{t}-") or r.name.startswith(f"{t}_")))
-                            for t in target_ids
-                        )
-                    )
-            elif mode == "orphan":
-                match = r.is_orphan
-
-            if not match:
-                continue
-
-            if r.kind == "container":
-                to_clean_containers.append(r)
-            elif r.kind == "image":
-                to_clean_images.append(r)
-            elif r.kind == "network":
-                to_clean_networks.append(r)
-            elif r.kind == "volume":
-                if preserve_volumes and not (mode == "test" and r.is_test):
-                    protected_volumes.append(r)
-                else:
-                    to_clean_volumes.append(r)
-
-        return CleanupPlan(
-            mode=mode,
-            target_project=target_project,
-            containers=tuple(to_clean_containers),
-            images=tuple(to_clean_images),
-            networks=tuple(to_clean_networks),
-            volumes=tuple(to_clean_volumes),
-            protected_volumes=tuple(protected_volumes),
-        )
-
-    @classmethod
-    def format_plan_preview(cls, plan: CleanupPlan) -> str:
-        """Generates clear, human-readable preview text for operator review."""
-        mode_titles = {
-            "test": "Temporary Test Resources",
-            "project": f"Project Resources ({plan.target_project or 'Selected Project'})",
-            "orphan": "Orphaned Resources & Leftovers",
-        }
-        lines = [
-            "=" * 80,
-            "Auto Docker Resource Cleaner — Cleanup Plan Preview",
-            "=" * 80,
-            f"Mode                 : {mode_titles.get(plan.mode, plan.mode)}",
-            f"Containers to remove : {len(plan.containers)}",
-            f"Images to remove     : {len(plan.images)}",
-            f"Networks to remove   : {len(plan.networks)}",
-            f"Volumes to remove    : {len(plan.volumes)}",
-            f"Volumes protected    : {len(plan.protected_volumes)} (User data preserved by default)",
-            "-" * 80,
-        ]
-        if plan.total_count == 0:
-            lines.append("  (No matching cleanable resources found; system is already clean)")
-        else:
-            if plan.containers:
-                lines.append("Containers to remove:")
-                for c in plan.containers:
-                    lines.append(f"  - {c.name} (ID: {c.id[:12]}, Status: {c.status})")
-            if plan.images:
-                lines.append("Images to remove:")
-                for img in plan.images:
-                    lines.append(f"  - {img.name} (ID: {img.id[:12]})")
-            if plan.networks:
-                lines.append("Networks to remove:")
-                for net in plan.networks:
-                    lines.append(f"  - {net.name} (ID: {net.id[:12]})")
-            if plan.volumes:
-                lines.append("Volumes to remove:")
-                for vol in plan.volumes:
-                    lines.append(f"  - {vol.name}")
-            if plan.protected_volumes:
-                lines.append("Protected Volumes (Will NOT be deleted):")
-                for vol in plan.protected_volumes:
-                    lines.append(f"  [PROTECTED] {vol.name}")
-        lines.append("=" * 80)
-        return "\n".join(lines)
-
-    @classmethod
-    def execute(cls, plan: CleanupPlan, prefix: list[str] | None = None) -> CleanupResult:
-        """Executes the cleanup plan authoritatively, verifying actual deletion of every resource."""
-        if not (plan.containers or plan.networks or plan.images or plan.volumes):
-            return CleanupResult(
-                success=True,
-                cleaned=(),
-                failed=(),
-                leftovers=(),
-                message="Successfully cleaned 0 resources."
-            )
-
-        cleaned: list[CleanableResource] = []
-        failed: list[tuple[CleanableResource, str]] = []
-
-        # 1. Stop and remove containers (never use -v so anonymous volumes are protected)
-        for c in plan.containers:
-            cls._run_docker(["stop", "-t", "3", c.id], prefix=prefix, timeout=15)
-            rm_res = cls._run_docker(["rm", "-f", c.id], prefix=prefix, timeout=15)
-            if rm_res.returncode == 0:
-                cleaned.append(c)
-            else:
-                err = (rm_res.stderr or rm_res.stdout or f"exit code {rm_res.returncode}").strip()
-                if "no such container" in err.lower():
-                    cleaned.append(c)
-                else:
-                    failed.append((c, f"container rm failed: {err}"))
-
-        # 2. Remove networks
-        for n in plan.networks:
-            net_res = cls._run_docker(["network", "rm", n.id], prefix=prefix, timeout=15)
-            if net_res.returncode == 0:
-                cleaned.append(n)
-            else:
-                err = (net_res.stderr or net_res.stdout or f"exit code {net_res.returncode}").strip()
-                if "no such network" in err.lower() or "not found" in err.lower():
-                    cleaned.append(n)
-                else:
-                    failed.append((n, f"network rm failed: {err}"))
-
-        # 3. Remove images
-        for img in plan.images:
-            img_res = cls._run_docker(["rmi", "-f", img.name if ":" in img.name else img.id], prefix=prefix, timeout=20)
-            if img_res.returncode == 0:
-                cleaned.append(img)
-            else:
-                err = (img_res.stderr or img_res.stdout or f"exit code {img_res.returncode}").strip()
-                if "no such image" in err.lower() or "not found" in err.lower():
-                    cleaned.append(img)
-                else:
-                    failed.append((img, f"image rmi failed: {err}"))
-
-        # 4. Remove volumes (if scheduled)
-        for vol in plan.volumes:
-            vol_res = cls._run_docker(["volume", "rm", "-f", vol.name], prefix=prefix, timeout=15)
-            if vol_res.returncode == 0:
-                cleaned.append(vol)
-            else:
-                err = (vol_res.stderr or vol_res.stdout or f"exit code {vol_res.returncode}").strip()
-                if "no such volume" in err.lower() or "not found" in err.lower():
-                    cleaned.append(vol)
-                else:
-                    failed.append((vol, f"volume rm failed: {err}"))
-
-        # 5. Authoritatively re-scan to verify that targeted resources are truly gone
-        post_scan = cls.scan(prefix=prefix)
-        remaining_ids = {r.id for r in post_scan} | {r.name for r in post_scan}
-        leftovers: list[CleanableResource] = []
-
-        for item in plan.containers:
-            if item.id in remaining_ids or item.name in remaining_ids:
-                leftovers.append(item)
-        for item in plan.networks:
-            if item.id in remaining_ids or item.name in remaining_ids:
-                leftovers.append(item)
-        for item in plan.images:
-            if item.id in remaining_ids or item.name in remaining_ids:
-                leftovers.append(item)
-            else:
-                insp = cls._run_docker(["image", "inspect", item.name], prefix=prefix, timeout=5)
-                if insp.returncode == 0:
-                    leftovers.append(item)
-        for item in plan.volumes:
-            if item.name in remaining_ids:
-                leftovers.append(item)
-
-        success = (len(failed) == 0 and len(leftovers) == 0)
-        summary_msg = (
-            f"Successfully cleaned {len(cleaned)} resources; 0 leftovers."
-            if success
-            else f"Cleanup incomplete: {len(failed)} failed operations, {len(leftovers)} lingering resources."
-        )
-        return CleanupResult(
-            success=success,
-            cleaned=tuple(cleaned),
-            failed=tuple(failed),
-            leftovers=tuple(leftovers),
-            message=summary_msg,
-        )
-
-    @classmethod
-    def clean_test_resources(
-        cls,
-        run_id: str | None = None,
-        project_name: str | None = None,
-        prefix: list[str] | None = None,
-        root_dir: Path | None = None,
-    ) -> tuple[bool, str]:
-        """Convenience method for automated test teardown.
-        Attempts compose down if compose.yaml exists, then authoritatively
-        cleans and verifies removal of all test resources.
-        """
-        errs: list[str] = []
-
-        # 1. If root_dir and compose.yaml exist, try compose down first
-        if root_dir and (root_dir / "compose.yaml").is_file():
-            compose_file = str(root_dir / "compose.yaml")
-            proj = project_name or (f"autodocker_live_{run_id}" if run_id else None)
-            cmd = ["compose"]
-            if proj:
-                cmd.extend(["-p", proj])
-            cmd.extend(["-f", compose_file, "down", "--volumes", "--remove-orphans", "-t", "5"])
-            down_res = cls._run_docker(cmd, prefix=prefix, timeout=60)
-            if down_res.returncode != 0:
-                err_text = (down_res.stderr or down_res.stdout or f"exit code {down_res.returncode}").strip()
-                errs.append(f"compose down failed: {err_text}")
-
-        # 2. Plan and execute removal of all matching test resources
-        plan = cls.plan_cleanup(mode="test", target_project=project_name, run_id=run_id, preserve_volumes=False, prefix=prefix)
-        result = cls.execute(plan, prefix=prefix)
-
-        if errs or not result.success:
-            fail_details = [f"{r.kind} {r.name}: {msg}" for r, msg in result.failed]
-            leftover_details = [f"{r.kind} {r.name} ({r.id})" for r in result.leftovers]
-            all_errs = errs + fail_details
-            if leftover_details:
-                all_errs.append(f"lingering resources: {', '.join(leftover_details)}")
-            return False, "; ".join(all_errs)
-
-        return True, "all project resources cleanly removed and verified"
-
-
-class LiveAcceptanceTest:
-    """Safe, reproducible live Docker acceptance test with full lifecycle execution."""
-
-    @staticmethod
-    def _is_local_docker_endpoint(endpoint: str) -> tuple[bool, str]:
-        """Evaluates whether a Docker host endpoint string represents a local Docker Engine."""
-        clean = endpoint.strip()
-        if not clean:
-            return True, "default local socket"
-        low = clean.lower()
-        if low.startswith("ssh://"):
-            return False, f"SSH remote daemon ({clean})"
-        if low.startswith("unix://") or low.startswith("/"):
-            return True, f"local Unix domain socket ({clean})"
-        if low.startswith("npipe://") or low.startswith(r"\\.\pipe"):
-            return True, f"local Windows named pipe ({clean})"
-        if low.startswith("tcp://") or low.startswith("http://") or low.startswith("https://"):
-            body = clean.split("://", 1)[1]
-            host = body.split(":", 1)[0].strip("[]")
-            if host in ("127.0.0.1", "localhost", "::1"):
-                return True, f"local loopback endpoint ({clean})"
-            return False, f"remote network host ({clean})"
-        if ":" in clean and not clean.startswith(("\\", "/")):
-            host = clean.split(":", 1)[0].strip("[]")
-            if host in ("127.0.0.1", "localhost", "::1"):
-                return True, f"local loopback endpoint ({clean})"
-            return False, f"remote network host ({clean})"
-        return False, f"unrecognized/remote endpoint ({clean})"
-
-    @classmethod
-    def verify_docker_endpoint(cls, context: str | None = None, docker_cli: str | None = None) -> tuple[bool, str, str | None]:
-        """Determines and verifies the effective Docker endpoint, rejecting remote daemons."""
-        # 1. Environment variable override: DOCKER_HOST
-        docker_host = os.environ.get("DOCKER_HOST", "").strip()
-        if docker_host:
-            is_local, reason = cls._is_local_docker_endpoint(docker_host)
-            if not is_local:
-                return (
-                    False,
-                    f"Remote Docker Engine detected via DOCKER_HOST={docker_host} ({reason}).\n"
-                    "Live acceptance test requires the local Docker daemon because local HTTP readiness\n"
-                    "verification (http://127.0.0.1:<port>) directly probes the local network stack.\n"
-                    "Unset DOCKER_HOST or configure it to point to a local Docker Engine.",
-                    None,
-                )
-
-        cli = docker_cli or shutil.which("docker")
-        effective_context = context or os.environ.get("DOCKER_CONTEXT")
-
-        if not cli:
-            if effective_context and effective_context not in ("default",):
-                return (
-                    False,
-                    f"Remote Docker context '{effective_context}' is unsupported for live-test.\n"
-                    "Live acceptance test requires the local Docker daemon because local HTTP readiness\n"
-                    "verification (http://127.0.0.1:<port>) directly probes the local network stack.\n"
-                    "Run live-test against the local Docker host or omit --docker-context.",
-                    effective_context,
-                )
-            return True, "local engine (docker CLI not found; handled by probe)", effective_context
-
-        # 2. Determine active context if omitted
-        if not effective_context:
+        # 3. Inspect effective context endpoint
+        if effective_context:
             try:
-                show_res = subprocess.run(
-                    [cli, "context", "show"],
+                insp_res = subprocess.run(
+                    [cli, "context", "inspect", effective_context],
                     capture_output=True, text=True, timeout=5, check=False,
                 )
-                if show_res.returncode == 0 and show_res.stdout.strip():
-                    effective_context = show_res.stdout.strip()
+                if insp_res.returncode != 0:
+                    detail = (insp_res.stderr or insp_res.stdout or f"exit code {insp_res.returncode}").strip()
+                    if effective_context == "default" and ("no such context" in detail.lower() or "not found" in detail.lower()):
+                        return True, "default local engine", effective_context
+                    if "no such context" in detail.lower() or "not found" in detail.lower():
+                        return (
+                            False,
+                            f"Remote Docker context '{effective_context}' is unsupported for live-test.\n"
+                            f"Context cannot be inspected or verified as a local engine ({detail}).\n"
+                            "Live acceptance test requires the local Docker daemon because local HTTP readiness\n"
+                            "verification (http://127.0.0.1:<port>) directly probes the local network stack.\n"
+                            "Run live-test against the local Docker host or omit --docker-context.",
+                            effective_context,
+                        )
+                    return False, f"BLOCKED: Unable to inspect Docker context '{effective_context}' ({detail}).", effective_context
+                data = json.loads(insp_res.stdout)
+                if isinstance(data, list) and len(data) > 0:
+                    endpoints = data[0].get("Endpoints", {})
+                    docker_ep = endpoints.get("docker", {})
+                    host_val = docker_ep.get("Host", "")
+                    if host_val:
+                        is_local, reason = cls._is_local_docker_endpoint(host_val)
+                        if not is_local:
                             return (
                                 False,
                                 f"Remote Docker context '{effective_context}' is unsupported for live-test.\n"
@@ -10837,7 +10823,7 @@ def self_test() -> bool:
             self.assertEqual(plan.services, ())
 
         def test_services_unknown_rejected(self):
-            for value in ("postgres", "redis,", "redis,redis", "", "redis;ollama"):
+            for value in ("oracle", "redis,", "redis,redis", "", "redis;ollama"):
                 with self.assertRaises(OpsError):
                     parse_services(value)
 
@@ -15696,6 +15682,80 @@ except ImportError:
                 df = Renderer().files(plan)["Dockerfile"]
                 self.assertIn("*-plain.jar", df)
                 self.assertNotIn("touch /build/app.jar", df)
+
+        def test_rc16_native_libs_modern_pms_postgres_and_nginx_proxy(self):
+            # 1. Native OS system libs (cv2 + psycopg2) + auto-detected PostgreSQL + DATABASE_URL
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td).resolve()
+                (repo / "requirements.txt").write_text("fastapi\nuvicorn\npsycopg2-binary\nopencv-python-headless\n")
+                (repo / "main.py").write_text("from fastapi import FastAPI\nimport psycopg2\nimport cv2\napp = FastAPI()\n")
+                target = target_for(str(repo))
+                insp = Inspector().inspect(target)
+                plan = Planner().build(Settings(target), insp)
+                self.assertIn("postgres", plan.services)
+                files = Renderer().files(plan)
+                self.assertIn("libpq-dev", files["Dockerfile"])
+                self.assertIn("libgl1", files["Dockerfile"])
+                self.assertIn("postgres:16-alpine", files["compose.yaml"])
+                self.assertIn("DATABASE_URL", files["compose.yaml"])
+                OutputManager(repo).write(files)
+                ok, rows = OfflineDeploymentAudit.evaluate(repo)
+                self.assertTrue(ok, f"Postgres+native libs audit failed: {rows}")
+
+            # 2. Python uv.lock and poetry.lock
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td).resolve()
+                (repo / "pyproject.toml").write_text('[project]\nname="u"\nversion="0.1"\ndependencies=["fastapi"]\n')
+                (repo / "uv.lock").write_text("version = 1\n")
+                (repo / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+                target = target_for(str(repo))
+                df = Renderer().files(Planner().build(Settings(target), Inspector().inspect(target)))["Dockerfile"]
+                self.assertIn("uv export --frozen", df)
+
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td).resolve()
+                (repo / "pyproject.toml").write_text('[tool.poetry]\nname="p"\nversion="0.1"\n')
+                (repo / "poetry.lock").write_text("# lock\n")
+                (repo / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+                target = target_for(str(repo))
+                df = Renderer().files(Planner().build(Settings(target), Inspector().inspect(target)))["Dockerfile"]
+                self.assertIn("poetry export --without-hashes", df)
+
+            # 3. Node.js pnpm, yarn, and bun
+            for lock_file, expected_cmd, expected_df in (
+                ("pnpm-lock.yaml", ("pnpm", "start"), "pnpm install --frozen-lockfile"),
+                ("yarn.lock", ("yarn", "start"), "yarn install --frozen-lockfile"),
+                ("bun.lockb", ("bun", "run", "start"), "oven/bun:1-alpine"),
+            ):
+                with tempfile.TemporaryDirectory() as td:
+                    repo = Path(td).resolve()
+                    (repo / "package.json").write_text('{"scripts":{"start":"node index.js"}}')
+                    (repo / lock_file).write_text("lock")
+                    target = target_for(str(repo))
+                    plan = Planner().build(Settings(target), Inspector().inspect(target))
+                    self.assertEqual(plan.command, expected_cmd)
+                    files = Renderer().files(plan)
+                    self.assertIn(expected_df, files["Dockerfile"])
+                    OutputManager(repo).write(files)
+                    ok, rows = OfflineDeploymentAudit.evaluate(repo)
+                    self.assertTrue(ok, f"{lock_file} audit failed: {rows}")
+
+            # 4. Standalone monorepo generates Nginx reverse-proxy (nginx.conf + Dockerfile.frontend)
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td).resolve()
+                (repo / "backend").mkdir()
+                (repo / "frontend").mkdir()
+                (repo / "backend" / "requirements.txt").write_text("fastapi\nuvicorn\n")
+                (repo / "backend" / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+                (repo / "frontend" / "package.json").write_text('{"scripts":{"build":"vite build"}}')
+                target = target_for(str(repo))
+                files = Renderer().files(Planner().build(Settings(target), Inspector().inspect(target)))
+                self.assertIn("nginx.conf", files)
+                self.assertIn("Dockerfile.frontend", files)
+                self.assertIn("proxy_pass http://app:8000", files["nginx.conf"])
+                OutputManager(repo).write(files)
+                ok, rows = OfflineDeploymentAudit.evaluate(repo)
+                self.assertTrue(ok, f"Standalone monorepo nginx audit failed: {rows}")
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)

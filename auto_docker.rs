@@ -2296,7 +2296,7 @@ impl OfflineDeploymentAudit {
         if !df.is_file() {
             problems.push("Generated Dockerfile missing".to_string());
         } else if let Ok(s) = fs::read_to_string(&df) {
-            if !s.contains("USER app") && !s.contains("USER nonroot") && !s.contains("USER node") && !s.contains("USER $APP_UID") && !s.contains("nginx") {
+            if !s.contains("USER app") && !s.contains("USER nonroot") && !s.contains("USER node") && !s.contains("USER bun") && !s.contains("USER $APP_UID") && !s.contains("nginx") {
                 problems.push("Dockerfile lacks unprivileged USER instruction".to_string());
             }
             if !s.contains("CMD [") {
@@ -2321,6 +2321,77 @@ impl OfflineDeploymentAudit {
 // ============================================================================
 // 11. Planner & Synthesis Engine
 // ============================================================================
+
+fn detect_node_pm(folder: &Path) -> &'static str {
+    if folder.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if folder.join("yarn.lock").is_file() {
+        "yarn"
+    } else if folder.join("bun.lockb").is_file() || folder.join("bun.lock").is_file() {
+        "bun"
+    } else {
+        "npm"
+    }
+}
+
+fn infer_system_libs(inspection: &Inspection, inferred_packages: &[String], base_image: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+    if base_image.contains("distroless") || base_image.contains("chainguard") {
+        return (Vec::new(), Vec::new());
+    }
+    let mut tokens: HashSet<String> = HashSet::new();
+    for imp in &inspection.entry.imports {
+        tokens.insert(imp.to_lowercase());
+        tokens.insert(imp.to_lowercase().replace('_', "-"));
+    }
+    for pkg in inferred_packages {
+        tokens.insert(pkg.to_lowercase());
+        tokens.insert(pkg.to_lowercase().replace('_', "-"));
+    }
+    if let Some(ref dep) = inspection.dependency {
+        if let Ok(raw) = fs::read_to_string(dep) {
+            let lower = raw.to_lowercase();
+            for key in &[
+                "psycopg2", "psycopg2-binary", "psycopg", "cv2", "opencv-python", "opencv-python-headless",
+                "pytesseract", "pdf2image", "weasyprint", "lxml", "pillow", "cryptography", "bcrypt",
+                "pyodbc", "moviepy", "pydub", "whisper", "cairosvg", "pycairo", "python-magic",
+            ] {
+                if lower.contains(key) {
+                    tokens.insert((*key).to_string());
+                }
+            }
+        }
+    }
+    let is_alpine = base_image.contains("alpine");
+    let mut build: Vec<&'static str> = Vec::new();
+    let mut runtime: Vec<&'static str> = Vec::new();
+    let mut add = |b_deb: &[&'static str], r_deb: &[&'static str], b_alp: &[&'static str], r_alp: &[&'static str]| {
+        let (bs, rs) = if is_alpine { (b_alp, r_alp) } else { (b_deb, r_deb) };
+        for p in bs { if !build.contains(p) { build.push(p); } }
+        for p in rs { if !runtime.contains(p) { runtime.push(p); } }
+    };
+    for tok in &tokens {
+        match tok.as_str() {
+            "psycopg2" | "psycopg2-binary" | "psycopg" => add(&["libpq-dev", "gcc"], &["libpq5"], &["postgresql-dev", "gcc", "musl-dev"], &["libpq"]),
+            "cv2" | "opencv-python" | "opencv-python-headless" => add(&[], &["libgl1", "libglib2.0-0"], &[], &["mesa-gl", "glib"]),
+            "pytesseract" => add(&[], &["tesseract-ocr"], &[], &["tesseract-ocr"]),
+            "pdf2image" => add(&[], &["poppler-utils"], &[], &["poppler-utils"]),
+            "weasyprint" => add(&[], &["libpango-1.0-0", "libpangoft2-1.0-0", "libgdk-pixbuf-2.0-0", "shared-mime-info"], &[], &["pango", "gdk-pixbuf"]),
+            "lxml" => add(&["libxml2-dev", "libxslt1-dev", "gcc"], &["libxml2", "libxslt1.1"], &["libxml2-dev", "libxslt-dev", "gcc", "musl-dev"], &["libxml2", "libxslt"]),
+            "pil" | "pillow" => add(&["libjpeg62-turbo-dev", "zlib1g-dev"], &["libjpeg62-turbo", "zlib1g"], &["jpeg-dev", "zlib-dev"], &["jpeg", "zlib"]),
+            "cryptography" => add(&["libffi-dev", "libssl-dev", "gcc"], &[], &["libffi-dev", "openssl-dev", "gcc", "musl-dev"], &[]),
+            "bcrypt" => add(&["libffi-dev", "gcc"], &[], &["libffi-dev", "gcc", "musl-dev"], &[]),
+            "pyodbc" => add(&["unixodbc-dev", "gcc", "g++"], &["unixodbc"], &["unixodbc-dev", "gcc", "g++"], &["unixodbc"]),
+            "moviepy" | "pydub" | "whisper" | "openai-whisper" => add(&[], &["ffmpeg"], &[], &["ffmpeg"]),
+            "cairosvg" => add(&[], &["libcairo2"], &[], &["cairo"]),
+            "pycairo" => add(&["libcairo2-dev", "pkg-config", "gcc"], &["libcairo2"], &["cairo-dev", "pkgconfig", "gcc", "musl-dev"], &["cairo"]),
+            "magic" | "python-magic" => add(&[], &["libmagic1"], &[], &["file"]),
+            _ => {}
+        }
+    }
+    build.sort();
+    runtime.sort();
+    (build, runtime)
+}
 
 fn is_python_identifier(s: &str) -> bool {
     let mut chars = s.chars();
@@ -2364,6 +2435,26 @@ fn resolve_python_module_target(root: &Path, entry_rel: &str, imports: &HashSet<
     (app_dir, module_parts.join("."))
 }
 
+fn needs_postgres(inspection: &Inspection) -> bool {
+    for imp in &inspection.entry.imports {
+        let lower = imp.to_lowercase().replace('_', "-");
+        if matches!(lower.as_str(), "psycopg2" | "psycopg2-binary" | "psycopg" | "asyncpg" | "npgsql") {
+            return true;
+        }
+    }
+    if let Some(ref dep) = inspection.dependency {
+        if let Ok(raw) = fs::read_to_string(dep) {
+            let lower = raw.to_lowercase();
+            for tok in &["psycopg2", "psycopg", "asyncpg", "gorm.io/driver/postgres", "npgsql", "\"pg\""] {
+                if lower.contains(tok) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub struct Planner;
 
 impl Planner {
@@ -2381,13 +2472,17 @@ impl Planner {
         let services = if let Some(ref overrides) = settings.services_override {
             overrides.clone()
         } else {
-            match mode {
+            let mut s = match mode {
                 Mode::Base => Vec::new(),
                 Mode::Mlops => vec!["mlflow".to_string()],
                 Mode::Llmops => vec!["mlflow".to_string(), "ollama".to_string()],
                 Mode::Genaiops => vec!["mlflow".to_string(), "ollama".to_string(), "redis".to_string()],
                 _ => Vec::new(),
+            };
+            if needs_postgres(&inspection) && !s.contains(&"postgres".to_string()) {
+                s.push("postgres".to_string());
             }
+            s
         };
 
         let lang = inspection.language;
@@ -2436,33 +2531,50 @@ impl Planner {
         } else {
             match lang {
                 ProjectLanguage::NodeJs => {
+                    let node_pm = detect_node_pm(&inspection.root);
                     let pkg_file = inspection.root.join("package.json");
                     if pkg_file.is_file() {
                         let raw = fs::read_to_string(&pkg_file).unwrap_or_default();
                         if raw.contains("\"start\"") {
-                            vec!["npm".to_string(), "start".to_string()]
+                            if node_pm == "bun" {
+                                vec!["bun".to_string(), "run".to_string(), "start".to_string()]
+                            } else {
+                                vec![node_pm.to_string(), "start".to_string()]
+                            }
                         } else if raw.contains("\"preview\"") {
-                            vec![
-                                "npm".to_string(),
-                                "run".to_string(),
-                                "preview".to_string(),
-                                "--".to_string(),
-                                "--host".to_string(),
-                                "0.0.0.0".to_string(),
-                                "--port".to_string(),
-                                port.unwrap_or(5173).to_string(),
-                            ]
+                            if node_pm == "yarn" {
+                                vec!["yarn".to_string(), "preview".to_string(), "--host".to_string(), "0.0.0.0".to_string(), "--port".to_string(), port.unwrap_or(5173).to_string()]
+                            } else if node_pm == "bun" {
+                                vec!["bun".to_string(), "run".to_string(), "preview".to_string(), "--host".to_string(), "0.0.0.0".to_string(), "--port".to_string(), port.unwrap_or(5173).to_string()]
+                            } else {
+                                vec![
+                                    node_pm.to_string(),
+                                    "run".to_string(),
+                                    "preview".to_string(),
+                                    "--".to_string(),
+                                    "--host".to_string(),
+                                    "0.0.0.0".to_string(),
+                                    "--port".to_string(),
+                                    port.unwrap_or(5173).to_string(),
+                                ]
+                            }
                         } else if raw.contains("\"serve\"") {
-                            vec!["npm".to_string(), "run".to_string(), "serve".to_string()]
+                            if node_pm == "yarn" {
+                                vec!["yarn".to_string(), "serve".to_string()]
+                            } else {
+                                vec![node_pm.to_string(), "run".to_string(), "serve".to_string()]
+                            }
                         } else if inspection.root.join(&inspection.entry.rel_path).is_file()
                             && inspection.entry.rel_path != "package.json"
                         {
-                            vec!["node".to_string(), inspection.entry.rel_path.clone()]
+                            vec![if node_pm == "bun" { "bun" } else { "node" }.to_string(), inspection.entry.rel_path.clone()]
+                        } else if node_pm == "bun" {
+                            vec!["bun".to_string(), "run".to_string(), "start".to_string()]
                         } else {
-                            vec!["npm".to_string(), "start".to_string()]
+                            vec![node_pm.to_string(), "start".to_string()]
                         }
                     } else {
-                        vec!["node".to_string(), inspection.entry.rel_path.clone()]
+                        vec![if node_pm == "bun" { "bun" } else { "node" }.to_string(), inspection.entry.rel_path.clone()]
                     }
                 }
                 ProjectLanguage::Go => vec!["/app/app".to_string()],
@@ -2583,7 +2695,13 @@ impl Planner {
 
         let python_image = settings.python_image.clone().unwrap_or_else(|| {
             match lang {
-                ProjectLanguage::NodeJs => "node:20-alpine".to_string(),
+                ProjectLanguage::NodeJs => {
+                    if detect_node_pm(&inspection.root) == "bun" {
+                        "oven/bun:1-alpine".to_string()
+                    } else {
+                        "node:20-alpine".to_string()
+                    }
+                }
                 ProjectLanguage::Go => "golang:1.23-alpine".to_string(),
                 ProjectLanguage::Rust => "rust:1.80-alpine".to_string(),
                 ProjectLanguage::Java => "eclipse-temurin:21-jre-alpine".to_string(),
@@ -2646,25 +2764,52 @@ impl Renderer {
             out.push_str(&format!("ARG NODE_IMAGE={}\n", plan.python_image));
             out.push_str("FROM ${NODE_IMAGE} AS builder\n");
             out.push_str("WORKDIR /build\n");
+            let node_pm = detect_node_pm(&plan.inspection.root);
+            let rt_user = if node_pm == "bun" { "bun" } else { "node" };
             if plan.inspection.root.join("package.json").is_file() {
-                out.push_str("COPY package*.json ./\n");
-                out.push_str("RUN npm ci || npm install\n");
-                out.push_str("COPY . .\n");
-                out.push_str("RUN if grep -q '\"build\":' package.json; then npm run build --if-present; fi\n\n");
+                match node_pm {
+                    "pnpm" => {
+                        out.push_str("COPY package.json pnpm-lock.yaml* ./\n");
+                        out.push_str("RUN corepack enable && (pnpm install --frozen-lockfile || pnpm install)\n");
+                        out.push_str("COPY . .\n");
+                        out.push_str("RUN if grep -q '\"build\":' package.json; then pnpm run build; fi\n\n");
+                    }
+                    "yarn" => {
+                        out.push_str("COPY package.json yarn.lock* ./\n");
+                        out.push_str("RUN corepack enable && (yarn install --frozen-lockfile || yarn install)\n");
+                        out.push_str("COPY . .\n");
+                        out.push_str("RUN if grep -q '\"build\":' package.json; then yarn build; fi\n\n");
+                    }
+                    "bun" => {
+                        out.push_str("COPY package.json bun.lock* ./\n");
+                        out.push_str("RUN bun install --frozen-lockfile || bun install\n");
+                        out.push_str("COPY . .\n");
+                        out.push_str("RUN if grep -q '\"build\":' package.json; then bun run build; fi\n\n");
+                    }
+                    _ => {
+                        out.push_str("COPY package*.json ./\n");
+                        out.push_str("RUN npm ci || npm install\n");
+                        out.push_str("COPY . .\n");
+                        out.push_str("RUN if grep -q '\"build\":' package.json; then npm run build --if-present; fi\n\n");
+                    }
+                }
                 out.push_str("FROM ${NODE_IMAGE} AS runtime\n");
                 out.push_str("ENV NODE_ENV=production\n");
+                if node_pm == "pnpm" || node_pm == "yarn" {
+                    out.push_str("RUN corepack enable\n");
+                }
                 out.push_str("WORKDIR /app\n");
-                out.push_str("COPY --from=builder --chown=node:node /build /app\n");
+                out.push_str(&format!("COPY --from=builder --chown={}:{} /build /app\n", rt_user, rt_user));
             } else {
                 out.push_str("FROM ${NODE_IMAGE} AS runtime\n");
                 out.push_str("ENV NODE_ENV=production\n");
                 out.push_str("WORKDIR /app\n");
-                out.push_str("COPY --chown=node:node . /app\n");
+                out.push_str(&format!("COPY --chown={}:{} . /app\n", rt_user, rt_user));
             }
             if let Some(p) = plan.port {
                 out.push_str(&format!("EXPOSE {}\n", p));
             }
-            out.push_str("USER node\n\n");
+            out.push_str(&format!("USER {}\n\n", rt_user));
             let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
             out.push_str(&format!("CMD [{}]\n", cmd_formatted.join(", ")));
             return out;
@@ -2856,9 +3001,20 @@ impl Renderer {
             out.push_str("RUN npm run build\n\n");
         }
 
+        let (sys_build, sys_runtime) = infer_system_libs(&plan.inspection, &plan.inferred_packages, &plan.python_image);
         out.push_str(&format!("FROM {} AS builder\n", plan.python_image));
         out.push_str("WORKDIR /build\n");
         out.push_str("ENV PYTHONDONTWRITEBYTECODE=1 \\\n    PYTHONUNBUFFERED=1\n\n");
+        if !sys_build.is_empty() {
+            if plan.python_image.contains("alpine") {
+                out.push_str(&format!("RUN apk add --no-cache {}\n\n", sys_build.join(" ")));
+            } else {
+                out.push_str(&format!(
+                    "RUN apt-get update && apt-get install -y --no-install-recommends {} && rm -rf /var/lib/apt/lists/*\n\n",
+                    sys_build.join(" ")
+                ));
+            }
+        }
 
         if let Some(ref dep_path) = plan.inspection.dependency {
             out.push_str("COPY . /build\n");
@@ -2868,10 +3024,28 @@ impl Renderer {
                 .to_string_lossy()
                 .replace('\\', "/");
             let dep_name = dep_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let dep_dir = dep_path.parent().unwrap_or(&plan.inspection.root);
             if dep_name.ends_with(".txt") {
                 out.push_str(&format!(
                     "RUN pip install --no-cache-dir --user -r \"{}\"\n\n",
                     rel_dep.replace('"', "\\\"")
+                ));
+            } else if dep_name == "pyproject.toml" && dep_dir.join("uv.lock").is_file() {
+                let rel_dir = Path::new(&rel_dep).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+                let cd_prefix = if rel_dir.is_empty() || rel_dir == "." { String::new() } else { format!("cd \"{}\" && ", rel_dir) };
+                out.push_str(&format!(
+                    "RUN pip install --no-cache-dir uv && {}uv export --frozen --no-dev --no-emit-project -o /tmp/req.txt && pip install --no-cache-dir --user -r /tmp/req.txt\n\n",
+                    cd_prefix
+                ));
+            } else if dep_name == "pyproject.toml"
+                && (dep_dir.join("poetry.lock").is_file()
+                    || fs::read_to_string(dep_path).map(|t| t.contains("[tool.poetry]")).unwrap_or(false))
+            {
+                let rel_dir = Path::new(&rel_dep).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+                let cd_prefix = if rel_dir.is_empty() || rel_dir == "." { String::new() } else { format!("cd \"{}\" && ", rel_dir) };
+                out.push_str(&format!(
+                    "RUN pip install --no-cache-dir poetry poetry-plugin-export && {}poetry export --without-hashes --only main -f requirements.txt -o /tmp/req.txt && pip install --no-cache-dir --user -r /tmp/req.txt\n\n",
+                    cd_prefix
                 ));
             } else {
                 let rel_dir = Path::new(&rel_dep)
@@ -2905,6 +3079,16 @@ impl Renderer {
         };
         out.push_str(&format!("FROM {} AS runtime\n", plan.python_image));
         out.push_str("WORKDIR /app\n");
+        if !sys_runtime.is_empty() {
+            if plan.python_image.contains("alpine") {
+                out.push_str(&format!("RUN apk add --no-cache {}\n", sys_runtime.join(" ")));
+            } else {
+                out.push_str(&format!(
+                    "RUN apt-get update && apt-get install -y --no-install-recommends {} && rm -rf /var/lib/apt/lists/*\n",
+                    sys_runtime.join(" ")
+                ));
+            }
+        }
         out.push_str(&format!(
             "ENV PYTHONDONTWRITEBYTECODE=1 \\\n    PYTHONUNBUFFERED=1 \\\n    PYTHONPATH={} \\\n    PATH=/home/app/.local/bin:$PATH\n\n",
             pythonpath
@@ -6774,6 +6958,46 @@ pub fn run_self_test() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_131_native_libs_modern_pms_and_postgres() {
+        // 1. Native libs + auto-detected Postgres
+        let dir = make_test_dir("t131_pg_cv");
+        fs::write(dir.join("requirements.txt"), "fastapi\nuvicorn\npsycopg2-binary\nopencv-python-headless\n").unwrap();
+        fs::write(dir.join("main.py"), "from fastapi import FastAPI\nimport psycopg2\nimport cv2\napp = FastAPI()\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        assert!(plan.services.contains(&"postgres".to_string()));
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("libpq-dev"));
+        assert!(df.contains("libgl1"));
+        let cy = Renderer::compose(&plan);
+        assert!(cy.contains("postgres:16-alpine"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. uv.lock & pnpm-lock.yaml & bun.lockb
+        let dir = make_test_dir("t131_uv");
+        fs::write(dir.join("pyproject.toml"), "[project]\nname=\"u\"\nversion=\"0.1\"\n").unwrap();
+        fs::write(dir.join("uv.lock"), "version = 1\n").unwrap();
+        fs::write(dir.join("main.py"), "from fastapi import FastAPI\napp = FastAPI()\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let df = Renderer::dockerfile(&Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap());
+        assert!(df.contains("uv export --frozen"));
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = make_test_dir("t131_bun");
+        fs::write(dir.join("package.json"), "{\"scripts\":{\"start\":\"bun index.ts\"}}").unwrap();
+        fs::write(dir.join("bun.lockb"), "lock").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        assert_eq!(plan.command, vec!["bun".to_string(), "run".to_string(), "start".to_string()]);
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("oven/bun:1-alpine"));
+        assert!(df.contains("USER bun"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------------------
     // Execute all 118 regression tests
     // ------------------------------------------------------------------------
@@ -6922,6 +7146,7 @@ pub fn run_self_test() {
     run_test!(test_128_offline_audit_accepts_polyglot_nonroot_users);
     run_test!(test_129_fullstack_monorepo_nested_manifest_package_and_frontend);
     run_test!(test_130_beta1_polyglot_build_hardening);
+    run_test!(test_131_native_libs_modern_pms_and_postgres);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);
