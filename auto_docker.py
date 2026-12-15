@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Auto Docker 3.0 RC8 — SMART Mode: single-file, standard-library Docker infrastructure generator.
+"""Auto Docker 3.0.0-rc10.1 — SMART Mode: single-file, standard-library Docker infrastructure generator.
 
 Run:      python auto_docker.py
 Automate: python auto_docker.py generate '/path/to/app.py' --mode llmops --yes
@@ -3687,7 +3687,7 @@ class Renderer:
                 "command": ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000",
                             "--backend-store-uri", "sqlite:////mlflow/mlflow.db",
                             "--artifacts-destination", "/mlflow/artifacts",
-                            "--allowed-hosts", "*"],
+                            "--allowed-hosts", "localhost,127.0.0.1,mlflow,mlflow:5000,app,host.docker.internal"],
                 "ports": [f"127.0.0.1:{mlport}:5000"],
                 "volumes": ["mlflow-data:/mlflow"],
                 # The published MLflow image contains Python; no curl installation required.
@@ -3702,7 +3702,7 @@ class Renderer:
         if "ollama" in plan.services:
             ollama_port = published['ollama'].host
             ollama: dict[str, Any] = {
-                "image": service_images.get('ollama', 'ollama/ollama:latest'),
+                "image": service_images.get('ollama', 'ollama/ollama:0.6.2'),
                 "restart": "unless-stopped",
                 "ports": [f"127.0.0.1:{ollama_port}:11434"],
                 "volumes": ["ollama-data:/root/.ollama"],
@@ -6428,6 +6428,8 @@ class OfflineDeploymentAudit:
                     failures.append('FAIL: Host port is missing its loopback-only Compose binding')
         if 'ollama/ollama:latest' in compose:
             warnings.append('WARN: Ollama uses a mutable latest tag; pin a reviewed image digest for reproducibility.')
+        elif 'ollama/ollama:' in compose and 'ollama/ollama@sha256:' not in compose:
+            warnings.append('WARN: Ollama image uses a mutable version tag; verify the image digest for release.')
         if 'ghcr.io/mlflow/mlflow:' in compose and 'ghcr.io/mlflow/mlflow@sha256:' not in compose:
             warnings.append('WARN: MLflow image uses a mutable version tag; verify the image digest for release.')
         if 'redis:7.4-alpine' in compose:
@@ -12431,7 +12433,7 @@ def self_test() -> bool:
             ok, rows = OfflineDeploymentAudit.evaluate(self.root)
             self.assertTrue(ok, rows)
             self.assertIn('unpinned', ' '.join(rows).lower())
-            self.assertIn('latest tag', ' '.join(rows).lower())
+            self.assertIn('version tag', ' '.join(rows).lower())
 
         def test_offline_audit_detects_tampered_output(self):
             OutputManager(self.root).write(self.config()[1])
@@ -16431,6 +16433,19 @@ except ImportError:
                 self.assertIn("path: /health", files["templates/deployment.yaml"])
                 self.assertEqual(main(["helm", str(repo), "--yes"]), 0)
                 self.assertTrue((repo / OUTPUT / "helm" / chart_name / "Chart.yaml").is_file())
+
+        def test_rc18_audit_hardening_mlflow_hosts_and_ollama_pin(self):
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td).resolve()
+                (repo / "requirements.txt").write_text("fastapi\nuvicorn\n")
+                (repo / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+                target = target_for(str(repo))
+                plan = Planner().build(Settings(target, Mode.LLMOPS), Inspector().inspect(target))
+                cy = Renderer().files(plan)["compose.yaml"]
+                self.assertNotIn('"--allowed-hosts", "*"', cy)
+                self.assertIn("localhost,127.0.0.1,mlflow,mlflow:5000,app,host.docker.internal", cy)
+                self.assertNotIn("ollama/ollama:latest", cy)
+                self.assertIn("ollama/ollama:0.6.2", cy)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)

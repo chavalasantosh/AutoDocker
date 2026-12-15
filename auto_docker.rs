@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const VERSION: &str = "3.0.0-rc10.1";
-pub const MAX_VISITED_FILES: usize = 240;
+pub const MAX_VISITED_FILES: usize = 3000;
 pub const MAX_PROJECT_SIZE_BYTES: u64 = 100 * 1024 * 1024 * 1024; // 100 GB
 pub const COMPOSE_INDENT: &str = "  ";
 pub const OUTPUT_DIR: &str = ".opsforge";
@@ -57,13 +57,33 @@ impl std::error::Error for OpsError {}
 pub struct JsonLogFormatter;
 
 impl JsonLogFormatter {
+    pub fn escape_json_str(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 8);
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\x08' => out.push_str("\\b"),
+                '\x0c' => out.push_str("\\f"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
     pub fn format_record(severity: &str, component: &str, event: &str, details: Option<&str>) -> String {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let safe_event = event.replace('"', "\\\"").replace('\n', " ");
-        let safe_details = details.map(|d| d.replace('"', "\\\"").replace('\n', " ")).unwrap_or_default();
+        let safe_sev = Self::escape_json_str(severity);
+        let safe_comp = Self::escape_json_str(component);
+        let safe_event = Self::escape_json_str(event);
+        let safe_details = details.map(Self::escape_json_str).unwrap_or_default();
         format!(
             "{{\"time\": {}, \"severity\": \"{}\", \"component\": \"{}\", \"event\": \"{}\", \"details\": \"{}\"}}",
-            now, severity, component, safe_event, safe_details
+            now, safe_sev, safe_comp, safe_event, safe_details
         )
     }
 }
@@ -3234,7 +3254,7 @@ impl Renderer {
             out.push_str("  mlflow:\n");
             out.push_str("    image: ghcr.io/mlflow/mlflow:v3.7.0\n");
             out.push_str("    restart: unless-stopped\n");
-            out.push_str("    command: [\"mlflow\", \"server\", \"--host\", \"0.0.0.0\", \"--port\", \"5000\", \"--backend-store-uri\", \"sqlite:////mlflow/mlflow.db\", \"--artifacts-destination\", \"/mlflow/artifacts\", \"--allowed-hosts\", \"*\"]\n");
+            out.push_str("    command: [\"mlflow\", \"server\", \"--host\", \"0.0.0.0\", \"--port\", \"5000\", \"--backend-store-uri\", \"sqlite:////mlflow/mlflow.db\", \"--artifacts-destination\", \"/mlflow/artifacts\", \"--allowed-hosts\", \"localhost,127.0.0.1,mlflow,mlflow:5000,app,host.docker.internal\"]\n");
             out.push_str(&format!("    ports:\n      - \"127.0.0.1:{}:5000\"\n", mlflow_host_port));
             out.push_str("    volumes:\n      - mlflow-data:/mlflow\n");
             out.push_str("    healthcheck:\n");
@@ -3244,7 +3264,7 @@ impl Renderer {
 
         if plan.services.contains(&"ollama".to_string()) {
             out.push_str("  ollama:\n");
-            out.push_str("    image: ollama/ollama:latest\n");
+            out.push_str("    image: ollama/ollama:0.6.2\n");
             out.push_str("    restart: unless-stopped\n");
             out.push_str("    ports:\n      - \"127.0.0.1:11434:11434\"\n");
             out.push_str("    volumes:\n      - ollama-data:/root/.ollama\n");
@@ -7225,6 +7245,29 @@ pub fn run_self_test() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_133_audit_hardening_json_escape_mlflow_and_ollama() {
+        // AD-009: Windows backslashes, quotes, tabs, newlines, control chars
+        let rec = JsonLogFormatter::format_record("INFO", "win\\path", "line1\n\"quoted\"\t", Some("C:\\Users\\app\r\x01"));
+        assert!(rec.contains("win\\\\path"), "rec: {}", rec);
+        assert!(rec.contains("line1\\n\\\"quoted\\\"\\t"), "rec: {}", rec);
+        assert!(rec.contains("C:\\\\Users\\\\app\\r\\u0001"), "rec: {}", rec);
+        // AD-006: walk limit parity
+        assert_eq!(MAX_VISITED_FILES, 3000);
+        // AD-002 & AD-010: MLflow host allowlist & pinned Ollama tag
+        let dir = make_test_dir("t133_audit");
+        fs::write(dir.join("main.py"), "from fastapi import FastAPI\napp = FastAPI()\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let mut settings = Settings::new(target);
+        settings.mode = Mode::Llmops;
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        let cy = Renderer::compose(&plan);
+        assert!(!cy.contains("\"*\""));
+        assert!(cy.contains("localhost,127.0.0.1,mlflow,mlflow:5000,app,host.docker.internal"));
+        assert!(!cy.contains("ollama/ollama:latest"));
+        assert!(cy.contains("ollama/ollama:0.6.2"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------------------
     // Execute all 118 regression tests
     // ------------------------------------------------------------------------
@@ -7375,6 +7418,7 @@ pub fn run_self_test() {
     run_test!(test_130_beta1_polyglot_build_hardening);
     run_test!(test_131_native_libs_modern_pms_and_postgres);
     run_test!(test_132_helm_chart_generation);
+    run_test!(test_133_audit_hardening_json_escape_mlflow_and_ollama);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);
