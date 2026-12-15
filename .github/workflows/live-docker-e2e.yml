@@ -1,0 +1,141 @@
+name: Auto Docker Live Container E2E
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-docker-builds:
+    name: Live Docker Build & HTTP Probe (${{ matrix.archetype }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        archetype: [fastapi-nested, nodejs-http, golang-cmd-server, static-nginx]
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Verify Docker Engine & Compose
+        run: |
+          docker version
+          docker compose version
+
+      - name: Build, Launch, Probe HTTP & Verify Non-Root (${{ matrix.archetype }})
+        run: |
+          set -euo pipefail
+          WORK="/tmp/e2e_${{ matrix.archetype }}"
+          rm -rf "$WORK" && mkdir -p "$WORK"
+
+          case "${{ matrix.archetype }}" in
+            fastapi-nested)
+              mkdir -p "$WORK/backend/app"
+              printf 'fastapi>=0.110\nuvicorn>=0.29\n' > "$WORK/backend/requirements.txt"
+              touch "$WORK/backend/app/__init__.py"
+              printf 'MARKER = "AUTO_DOCKER_FASTAPI_OK"\n' > "$WORK/backend/app/core.py"
+              cat << 'EOF' > "$WORK/backend/app/main.py"
+          from fastapi import FastAPI
+          from app.core import MARKER
+          app = FastAPI()
+          @app.get("/health")
+          def health():
+              return {"status": MARKER}
+          EOF
+              URL="http://127.0.0.1:8000/health"
+              EXPECT="AUTO_DOCKER_FASTAPI_OK"
+              EXTRA_ARGS="--health-path /health"
+              ;;
+            nodejs-http)
+              cat << 'EOF' > "$WORK/package.json"
+          {"name": "e2e-node", "version": "1.0.0", "scripts": {"start": "node server.js"}}
+          EOF
+              cat << 'EOF' > "$WORK/server.js"
+          const http = require("http");
+          http.createServer((req, res) => {
+            res.writeHead(200, {"Content-Type": "text/plain"});
+            res.end("AUTO_DOCKER_NODE_OK");
+          }).listen(3000, "0.0.0.0");
+          EOF
+              URL="http://127.0.0.1:3000/"
+              EXPECT="AUTO_DOCKER_NODE_OK"
+              EXTRA_ARGS=""
+              ;;
+            golang-cmd-server)
+              mkdir -p "$WORK/cmd/server"
+              printf 'module e2ego\n\ngo 1.23\n' > "$WORK/go.mod"
+              cat << 'EOF' > "$WORK/cmd/server/main.go"
+          package main
+          import (
+              "fmt"
+              "net/http"
+          )
+          func main() {
+              http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+                  fmt.Fprint(w, "AUTO_DOCKER_GO_OK")
+              })
+              http.ListenAndServe(":8080", nil)
+          }
+          EOF
+              URL="http://127.0.0.1:8080/"
+              EXPECT="AUTO_DOCKER_GO_OK"
+              EXTRA_ARGS=""
+              ;;
+            static-nginx)
+              printf '<!doctype html><html><body>AUTO_DOCKER_STATIC_OK</body></html>\n' > "$WORK/index.html"
+              URL="http://127.0.0.1:8080/"
+              EXPECT="AUTO_DOCKER_STATIC_OK"
+              EXTRA_ARGS=""
+              ;;
+          esac
+
+          python auto_docker.py generate "$WORK" $EXTRA_ARGS --yes
+          python auto_docker.py audit "$WORK"
+          docker compose -f "$WORK/.opsforge/compose.yaml" build
+          docker compose -f "$WORK/.opsforge/compose.yaml" up -d
+
+          trap 'docker compose -f "$WORK/.opsforge/compose.yaml" logs --tail=50 || true; docker compose -f "$WORK/.opsforge/compose.yaml" down -v --remove-orphans || true' EXIT
+
+          for i in $(seq 1 30); do
+            BODY=$(curl -fsS "$URL" 2>/dev/null || true)
+            if echo "$BODY" | grep -q "$EXPECT"; then
+              echo "[PASS] Live HTTP probe succeeded: $URL -> $BODY"
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS "$URL" | grep -q "$EXPECT"
+
+          if [ "${{ matrix.archetype }}" != "static-nginx" ]; then
+            UID_IN_CONTAINER=$(docker compose -f "$WORK/.opsforge/compose.yaml" exec -T app id -u)
+            echo "Container runtime UID: $UID_IN_CONTAINER"
+            test "$UID_IN_CONTAINER" != "0"
+          fi
+
+  builtin-live-acceptance:
+    name: Built-in Live Acceptance Proof (live-test --yes)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Run Auto Docker Live Acceptance Test
+        run: |
+          python auto_docker.py live-test --yes
