@@ -340,6 +340,8 @@ pub struct Inspection {
     pub python_count: usize,
     pub warnings: Vec<String>,
     pub language: ProjectLanguage,
+    pub frontend_dir: Option<String>,
+    pub frontend_dist: String,
 }
 
 impl Inspection {
@@ -1292,6 +1294,26 @@ pub fn detect_project_language(root: &Path, selected: Option<&str>) -> ProjectLa
     ProjectLanguage::Python
 }
 
+fn detect_companion_frontend(root: &Path) -> Option<(String, String)> {
+    for sub in &["frontend", "client", "web", "ui"] {
+        let sub_dir = root.join(sub);
+        let pkg = sub_dir.join("package.json");
+        if sub_dir.is_dir() && pkg.is_file() {
+            if let Ok(raw) = fs::read_to_string(&pkg) {
+                if raw.contains("\"build\"") {
+                    let dist = if raw.contains("react-scripts") {
+                        "build".to_string()
+                    } else {
+                        "dist".to_string()
+                    };
+                    return Some((sub.to_string(), dist));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn inspect_nodejs(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsError> {
     let manifest_path = root.join("package.json");
     let mut framework = "nodejs".to_string();
@@ -1364,6 +1386,8 @@ fn inspect_nodejs(root: &Path, selected: Option<&str>) -> Result<Inspection, Ops
         python_count: 1,
         warnings: Vec::new(),
         language: ProjectLanguage::NodeJs,
+        frontend_dir: None,
+        frontend_dist: "dist".to_string(),
     })
 }
 
@@ -1424,6 +1448,7 @@ fn inspect_go(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsErro
         app_object_name: None,
     };
 
+    let fe = detect_companion_frontend(root);
     Ok(Inspection {
         root: root.to_path_buf(),
         entry: candidate.clone(),
@@ -1433,6 +1458,8 @@ fn inspect_go(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsErro
         python_count: 1,
         warnings: Vec::new(),
         language: ProjectLanguage::Go,
+        frontend_dir: fe.as_ref().map(|(d, _)| d.clone()),
+        frontend_dist: fe.map(|(_, o)| o).unwrap_or_else(|| "dist".to_string()),
     })
 }
 
@@ -1478,6 +1505,7 @@ fn inspect_rust(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsEr
         app_object_name: None,
     };
 
+    let fe = detect_companion_frontend(root);
     Ok(Inspection {
         root: root.to_path_buf(),
         entry: candidate.clone(),
@@ -1487,6 +1515,8 @@ fn inspect_rust(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsEr
         python_count: 1,
         warnings: Vec::new(),
         language: ProjectLanguage::Rust,
+        frontend_dir: fe.as_ref().map(|(d, _)| d.clone()),
+        frontend_dist: fe.map(|(_, o)| o).unwrap_or_else(|| "dist".to_string()),
     })
 }
 
@@ -1530,6 +1560,7 @@ fn inspect_java(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsEr
         app_object_name: None,
     };
 
+    let fe = detect_companion_frontend(root);
     Ok(Inspection {
         root: root.to_path_buf(),
         entry: candidate.clone(),
@@ -1539,6 +1570,8 @@ fn inspect_java(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsEr
         python_count: 1,
         warnings: Vec::new(),
         language: ProjectLanguage::Java,
+        frontend_dir: fe.as_ref().map(|(d, _)| d.clone()),
+        frontend_dist: fe.map(|(_, o)| o).unwrap_or_else(|| "dist".to_string()),
     })
 }
 
@@ -1579,6 +1612,7 @@ fn inspect_dotnet(root: &Path, selected: Option<&str>) -> Result<Inspection, Ops
         app_object_name: None,
     };
 
+    let fe = detect_companion_frontend(root);
     Ok(Inspection {
         root: root.to_path_buf(),
         entry: candidate.clone(),
@@ -1588,6 +1622,8 @@ fn inspect_dotnet(root: &Path, selected: Option<&str>) -> Result<Inspection, Ops
         python_count: 1,
         warnings: Vec::new(),
         language: ProjectLanguage::Dotnet,
+        frontend_dir: fe.as_ref().map(|(d, _)| d.clone()),
+        frontend_dist: fe.map(|(_, o)| o).unwrap_or_else(|| "dist".to_string()),
     })
 }
 
@@ -1615,6 +1651,8 @@ fn inspect_static(root: &Path, selected: Option<&str>) -> Result<Inspection, Ops
         python_count: 1,
         warnings: Vec::new(),
         language: ProjectLanguage::Static,
+        frontend_dir: None,
+        frontend_dist: "dist".to_string(),
     })
 }
 
@@ -1739,14 +1777,48 @@ impl Inspector {
             candidates[0].clone()
         };
 
-        let req_txt = canonical_root.join("requirements.txt");
-        let pyproject = canonical_root.join("pyproject.toml");
-        let dependency = if req_txt.is_file() {
-            Some(req_txt)
-        } else if pyproject.is_file() {
-            Some(pyproject)
-        } else {
-            None
+        let dependency = {
+            let mut search_dirs: Vec<PathBuf> = vec![canonical_root.clone()];
+            let mut cur = Path::new(&selected_entry.rel_path).parent();
+            while let Some(p) = cur {
+                if !p.as_os_str().is_empty() {
+                    let abs = canonical_root.join(p);
+                    if abs.is_dir() && !search_dirs.contains(&abs) {
+                        search_dirs.push(abs);
+                    }
+                }
+                cur = p.parent();
+            }
+            for sub in &["backend", "api", "server", "app", "src", "service"] {
+                let abs = canonical_root.join(sub);
+                if abs.is_dir() && !search_dirs.contains(&abs) {
+                    search_dirs.push(abs);
+                }
+            }
+            let mut found: Option<PathBuf> = None;
+            for dir in &search_dirs {
+                let req = dir.join("requirements.txt");
+                if req.is_file() {
+                    found = Some(req);
+                    break;
+                }
+                let pyproj = dir.join("pyproject.toml");
+                if pyproj.is_file() {
+                    found = Some(pyproj);
+                    break;
+                }
+                let setup_cfg = dir.join("setup.cfg");
+                if setup_cfg.is_file() {
+                    found = Some(setup_cfg);
+                    break;
+                }
+                let setup_py = dir.join("setup.py");
+                if setup_py.is_file() {
+                    found = Some(setup_py);
+                    break;
+                }
+            }
+            found
         };
 
         let detected_mode = match selected_entry.framework.as_str() {
@@ -1757,6 +1829,7 @@ impl Inspector {
             _ => Mode::Base,
         };
 
+        let fe = detect_companion_frontend(&canonical_root);
         Ok(Inspection {
             root: canonical_root,
             entry: selected_entry,
@@ -1766,6 +1839,8 @@ impl Inspector {
             candidates,
             warnings: Vec::new(),
             language: ProjectLanguage::Python,
+            frontend_dir: fe.as_ref().map(|(d, _)| d.clone()),
+            frontend_dist: fe.map(|(_, o)| o).unwrap_or_else(|| "dist".to_string()),
         })
     }
 }
@@ -2239,6 +2314,48 @@ impl OfflineDeploymentAudit {
 // 11. Planner & Synthesis Engine
 // ============================================================================
 
+fn is_python_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn resolve_python_module_target(root: &Path, entry_rel: &str, imports: &HashSet<String>) -> (String, String) {
+    let entry_path = Path::new(entry_rel);
+    let stem = entry_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main");
+    let mut module_parts = vec![stem.to_string()];
+    let mut parent = entry_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+
+    while !parent.as_os_str().is_empty() && parent != Path::new(".") {
+        let dir_name = match parent.file_name().and_then(|s| s.to_str()) {
+            Some(name) if is_python_identifier(name) => name.to_string(),
+            _ => break,
+        };
+        let has_init = root.join(&parent).join("__init__.py").is_file();
+        let imported_pkg = imports.contains(&dir_name);
+        if has_init || imported_pkg {
+            module_parts.insert(0, dir_name);
+            parent = parent.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        } else {
+            break;
+        }
+    }
+
+    let app_dir_str = parent.to_string_lossy().replace('\\', "/");
+    let app_dir = if app_dir_str.is_empty() || app_dir_str == "." {
+        ".".to_string()
+    } else {
+        app_dir_str
+    };
+    (app_dir, module_parts.join("."))
+}
+
 pub struct Planner;
 
 impl Planner {
@@ -2325,17 +2442,18 @@ impl Planner {
                 ProjectLanguage::Python => match mode {
                     Mode::FastApi => {
                         let app_obj = inspection.entry.app_object_name.as_deref().unwrap_or("app");
-                        let stem = Path::new(&inspection.entry.rel_path)
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("main");
+                        let (app_dir, dotted_module) = resolve_python_module_target(
+                            &inspection.root,
+                            &inspection.entry.rel_path,
+                            &inspection.entry.imports,
+                        );
                         vec![
                             "python".to_string(),
                             "-m".to_string(),
                             "uvicorn".to_string(),
-                            format!("{}:{}", stem, app_obj),
+                            format!("{}:{}", dotted_module, app_obj),
                             "--app-dir".to_string(),
-                            ".".to_string(),
+                            app_dir,
                             "--host".to_string(),
                             "0.0.0.0".to_string(),
                             "--port".to_string(),
@@ -2343,12 +2461,23 @@ impl Planner {
                         ]
                     }
                     Mode::Flask => {
+                        let app_obj = inspection.entry.app_object_name.as_deref().unwrap_or("app");
+                        let (_, dotted_module) = resolve_python_module_target(
+                            &inspection.root,
+                            &inspection.entry.rel_path,
+                            &inspection.entry.imports,
+                        );
+                        let flask_target = if dotted_module.contains('.') {
+                            format!("{}:{}", dotted_module, app_obj)
+                        } else {
+                            inspection.entry.rel_path.clone()
+                        };
                         vec![
                             "python".to_string(),
                             "-m".to_string(),
                             "flask".to_string(),
                             "--app".to_string(),
-                            inspection.entry.rel_path.clone(),
+                            flask_target,
                             "run".to_string(),
                             "--host".to_string(),
                             "0.0.0.0".to_string(),
@@ -2616,17 +2745,44 @@ impl Renderer {
         out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
         out.push_str("# Multi-stage, non-root, hardened security profile\n\n");
 
+        if let Some(ref fe_dir) = plan.inspection.frontend_dir {
+            out.push_str(&format!("# Full-stack monorepo: build {}/ assets in isolated Node stage\n", fe_dir));
+            out.push_str("FROM node:20-alpine AS frontend-builder\n");
+            out.push_str("WORKDIR /frontend\n");
+            out.push_str(&format!("COPY {}/package*.json ./\n", fe_dir));
+            out.push_str("RUN npm ci || npm install\n");
+            out.push_str(&format!("COPY {}/ ./\n", fe_dir));
+            out.push_str("RUN npm run build\n\n");
+        }
+
         out.push_str(&format!("FROM {} AS builder\n", plan.python_image));
         out.push_str("WORKDIR /build\n");
         out.push_str("ENV PYTHONDONTWRITEBYTECODE=1 \\\n    PYTHONUNBUFFERED=1\n\n");
 
-        if plan.inspection.dependency.is_some() {
+        if let Some(ref dep_path) = plan.inspection.dependency {
             out.push_str("COPY . /build\n");
-            out.push_str("RUN if [ -f requirements.txt ]; then \\\n");
-            out.push_str("        pip install --no-cache-dir --user -r requirements.txt; \\\n");
-            out.push_str("    elif [ -f pyproject.toml ]; then \\\n");
-            out.push_str("        pip install --no-cache-dir --user .; \\\n");
-            out.push_str("    fi\n\n");
+            let rel_dep = dep_path
+                .strip_prefix(&plan.inspection.root)
+                .unwrap_or(dep_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let dep_name = dep_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if dep_name.ends_with(".txt") {
+                out.push_str(&format!(
+                    "RUN pip install --no-cache-dir --user -r \"{}\"\n\n",
+                    rel_dep.replace('"', "\\\"")
+                ));
+            } else {
+                let rel_dir = Path::new(&rel_dep)
+                    .parent()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let target_dir = if rel_dir.is_empty() { ".".to_string() } else { format!("./{}", rel_dir) };
+                out.push_str(&format!(
+                    "RUN pip install --no-cache-dir --user \"{}\"\n\n",
+                    target_dir.replace('"', "\\\"")
+                ));
+            }
         } else if !plan.inferred_packages.is_empty() {
             out.push_str(&format!(
                 "RUN pip install --no-cache-dir --user {}\n\n",
@@ -2634,9 +2790,24 @@ impl Renderer {
             ));
         }
 
+        let (app_dir, _) = resolve_python_module_target(
+            &plan.inspection.root,
+            &plan.inspection.entry.rel_path,
+            &plan.inspection.entry.imports,
+        );
+        let pythonpath = if app_dir != "."
+            && app_dir.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '/' || c == '-')
+        {
+            format!("/app/{}:/app", app_dir)
+        } else {
+            "/app".to_string()
+        };
         out.push_str(&format!("FROM {} AS runtime\n", plan.python_image));
         out.push_str("WORKDIR /app\n");
-        out.push_str("ENV PYTHONDONTWRITEBYTECODE=1 \\\n    PYTHONUNBUFFERED=1 \\\n    PATH=/home/app/.local/bin:$PATH\n\n");
+        out.push_str(&format!(
+            "ENV PYTHONDONTWRITEBYTECODE=1 \\\n    PYTHONUNBUFFERED=1 \\\n    PYTHONPATH={} \\\n    PATH=/home/app/.local/bin:$PATH\n\n",
+            pythonpath
+        ));
 
         if plan.python_image.contains("alpine") {
             out.push_str("RUN addgroup -S app && adduser -S app -G app && chown app:app /app\n\n");
@@ -2646,7 +2817,15 @@ impl Renderer {
             out.push_str("RUN groupadd -r app && useradd -r -g app -d /home/app -m app\n\n");
         }
         out.push_str("COPY --from=builder --chown=app:app /root/.local /home/app/.local\n");
-        out.push_str("COPY --chown=app:app . /app\n\n");
+        out.push_str("COPY --chown=app:app . /app\n");
+        if let Some(ref fe_dir) = plan.inspection.frontend_dir {
+            let fe_dist = &plan.inspection.frontend_dist;
+            out.push_str(&format!(
+                "COPY --from=frontend-builder --chown=app:app /frontend/{} /app/{}/{}\n",
+                fe_dist, fe_dir, fe_dist
+            ));
+        }
+        out.push_str("\n");
 
         if plan.execution_kind == ExecutionKind::Web {
             let p = plan.port.unwrap_or(8000);
@@ -6408,6 +6587,51 @@ pub fn run_self_test() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_129_fullstack_monorepo_nested_manifest_package_and_frontend() {
+        let dir = make_test_dir("t129_fullstack");
+        fs::create_dir_all(dir.join("backend").join("app")).unwrap();
+        fs::create_dir_all(dir.join("frontend")).unwrap();
+        fs::write(dir.join("backend").join("requirements.txt"), "fastapi>=0.110\nuvicorn>=0.29\n").unwrap();
+        fs::write(dir.join("backend").join("app").join("__init__.py"), "").unwrap();
+        fs::write(dir.join("backend").join("app").join("core.py"), "VALUE = 42\n").unwrap();
+        fs::write(
+            dir.join("backend").join("app").join("main.py"),
+            "from fastapi import FastAPI\nfrom app.core import VALUE\napp = FastAPI()\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("frontend").join("package.json"),
+            "{\"name\":\"ui\",\"scripts\":{\"build\":\"vite build\"}}",
+        )
+        .unwrap();
+
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let ins = Inspector::inspect(&settings.target, None).unwrap();
+        assert!(ins.dependency.as_ref().unwrap().ends_with("requirements.txt"));
+        assert_eq!(ins.frontend_dir.as_deref(), Some("frontend"));
+        assert_eq!(ins.frontend_dist, "dist");
+
+        let plan = Planner::build(&settings, ins).unwrap();
+        assert!(plan.command.contains(&"app.main:app".to_string()), "cmd: {:?}", plan.command);
+        let idx = plan.command.iter().position(|x| x == "--app-dir").unwrap();
+        assert_eq!(plan.command[idx + 1], "backend");
+
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("backend/requirements.txt"), "df:\n{}", df);
+        assert!(df.contains("PYTHONPATH=/app/backend:/app"), "df:\n{}", df);
+        assert!(df.contains("FROM node:20-alpine AS frontend-builder"), "df:\n{}", df);
+        assert!(df.contains("COPY --from=frontend-builder --chown=app:app /frontend/dist /app/frontend/dist"), "df:\n{}", df);
+
+        let out_dir = dir.join(OUTPUT_DIR);
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("Dockerfile"), &df).unwrap();
+        fs::write(out_dir.join("compose.yaml"), Renderer::compose(&plan)).unwrap();
+        let (ok, problems) = OfflineDeploymentAudit::evaluate(&dir);
+        assert!(ok, "Fullstack offline audit failed: {:?}", problems);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------------------
     // Execute all 118 regression tests
     // ------------------------------------------------------------------------
@@ -6554,6 +6778,7 @@ pub fn run_self_test() {
     run_test!(test_126_polyglot_dotnet_detection_and_dockerfile);
     run_test!(test_127_polyglot_static_web_detection_and_dockerfile);
     run_test!(test_128_offline_audit_accepts_polyglot_nonroot_users);
+    run_test!(test_129_fullstack_monorepo_nested_manifest_package_and_frontend);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);

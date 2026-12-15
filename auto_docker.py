@@ -153,6 +153,8 @@ class Inspection:
     python_count: int
     warnings: tuple[str, ...]
     language: str = "python"
+    frontend_dir: str | None = None
+    frontend_dist: str = "dist"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1044,40 +1046,102 @@ def _check_source(path: Path, root: Path) -> Candidate:
     )
 
 
-def _deps(root: Path) -> str | None:
-    # 1. Standard requirements.txt at root
-    if (root / "requirements.txt").is_file():
-        return "requirements.txt"
+def _detect_companion_frontend(root: Path) -> tuple[str, str] | None:
+    """Detect a companion frontend (React/Vite/Vue/Next) folder in a full-stack monorepo."""
+    for sub in ("frontend", "client", "web", "ui"):
+        sub_dir = root / sub
+        pkg = sub_dir / "package.json"
+        if sub_dir.is_dir() and not sub_dir.is_symlink() and pkg.is_file() and not pkg.is_symlink():
+            try:
+                raw = pkg.read_text(encoding="utf-8", errors="replace")[:100_000]
+                data = json.loads(raw)
+                scripts = data.get("scripts", {}) if isinstance(data, dict) else {}
+                if not isinstance(scripts, dict) or "build" not in scripts:
+                    continue
+                deps: dict[str, Any] = {}
+                if isinstance(data.get("dependencies"), dict):
+                    deps.update(data["dependencies"])
+                if isinstance(data.get("devDependencies"), dict):
+                    deps.update(data["devDependencies"])
+                if "react-scripts" in deps:
+                    dist_dir = "build"
+                else:
+                    dist_dir = "dist"
+                return (sub, dist_dir)
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def _deps_in_dir(root: Path, base: Path, prefix: str = "") -> str | None:
+    def _join(name: str) -> str:
+        return f"{prefix}/{name}" if prefix else name
+
+    # 1. Standard requirements.txt
+    if (base / "requirements.txt").is_file():
+        return _join("requirements.txt")
     # 2. Modern pyproject.toml
-    p = root / "pyproject.toml"
+    p = base / "pyproject.toml"
     if p.is_file():
         text = p.read_text(encoding="utf-8", errors="replace")[:200_000]
         if re.search(r"(?m)^\s*\[(project|build-system|tool\.poetry)\]\s*$", text):
-            return "pyproject.toml"
+            return _join("pyproject.toml")
     # 3. Setup configuration files
-    if (root / "setup.cfg").is_file():
-        return "setup.cfg"
-    if (root / "setup.py").is_file():
-        return "setup.py"
+    if (base / "setup.cfg").is_file():
+        return _join("setup.cfg")
+    if (base / "setup.py").is_file():
+        return _join("setup.py")
     # 4. Pipfile
-    if (root / "Pipfile").is_file():
-        return "Pipfile"
+    if (base / "Pipfile").is_file():
+        return _join("Pipfile")
     # 5. Conda environment manifests
-    if (root / "environment.yml").is_file():
-        return "environment.yml"
-    if (root / "environment.yaml").is_file():
-        return "environment.yaml"
+    if (base / "environment.yml").is_file():
+        return _join("environment.yml")
+    if (base / "environment.yaml").is_file():
+        return _join("environment.yaml")
     # 6. Specialized requirements files
-    if (root / "requirements-dev.txt").is_file():
-        return "requirements-dev.txt"
-    req_dir = root / "requirements"
+    if (base / "requirements-dev.txt").is_file():
+        return _join("requirements-dev.txt")
+    req_dir = base / "requirements"
     if req_dir.is_dir():
         for candidate in ("base.txt", "prod.txt", "production.txt", "common.txt", "requirements.txt", "dev.txt"):
             if (req_dir / candidate).is_file():
-                return f"requirements/{candidate}"
+                return _join(f"requirements/{candidate}")
         txts = sorted(f.name for f in req_dir.glob("*.txt") if f.is_file() and re.fullmatch(r"[A-Za-z0-9_.-]+\.txt", f.name))
         if txts:
-            return f"requirements/{txts[0]}"
+            return _join(f"requirements/{txts[0]}")
+    return None
+
+
+def _deps(root: Path, entry_path: str | None = None) -> str | None:
+    # Check project root first for full backward compatibility
+    found = _deps_in_dir(root, root, "")
+    if found:
+        return found
+
+    # Monorepo / subfolder backend manifest discovery:
+    # 1. Walk up from the detected entrypoint directory (e.g. backend/app/main.py -> backend/app -> backend)
+    candidate_subdirs: list[str] = []
+    if entry_path:
+        cur = Path(entry_path).parent
+        while cur.as_posix() not in ("", "."):
+            rel = cur.as_posix()
+            if rel not in candidate_subdirs:
+                candidate_subdirs.append(rel)
+            cur = cur.parent
+    # 2. Check conventional backend subdirectories
+    for common in ("backend", "api", "server", "app", "src", "service", "services/api", "services/backend"):
+        if common not in candidate_subdirs:
+            candidate_subdirs.append(common)
+
+    for sub in candidate_subdirs:
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", sub):
+            continue
+        sub_dir = root / sub
+        if sub_dir.is_dir() and not sub_dir.is_symlink():
+            found = _deps_in_dir(root, sub_dir, sub)
+            if found and re.fullmatch(r"[A-Za-z0-9_./-]+", found):
+                return found
     return None
 
 
@@ -1412,14 +1476,14 @@ class DependencyAudit:
         return names, issues
 
     @staticmethod
-    def _pyproject(root: Path) -> tuple[set[str], list[str]]:
-        path = root / "pyproject.toml"
+    def _pyproject(root: Path, manifest: str = "pyproject.toml") -> tuple[set[str], list[str]]:
+        path = root / manifest
         if path.is_symlink():
-            return set(), ["Refusing to audit symlinked pyproject.toml"]
+            return set(), [f"Refusing to audit symlinked {manifest}"]
         try:
             import tomllib  # Python 3.11+
             if path.stat().st_size > 256_000:
-                return set(), ["pyproject.toml too large to audit."]
+                return set(), [f"{manifest} too large to audit."]
             with path.open("rb") as f:
                 cfg = tomllib.load(f)
             project = cfg.get("project", {})
@@ -1537,18 +1601,18 @@ class DependencyAudit:
         return names, issues
 
     @staticmethod
-    def _pipfile(root: Path) -> tuple[set[str], list[str]]:
-        path = root / "Pipfile"
+    def _pipfile(root: Path, manifest: str = "Pipfile") -> tuple[set[str], list[str]]:
+        path = root / manifest
         if path.is_symlink():
-            return set(), ["Refusing to audit symlinked Pipfile"]
+            return set(), [f"Refusing to audit symlinked {manifest}"]
         try:
             if not path.is_file():
                 return set(), []
             if path.stat().st_size > 256_000:
-                return set(), ["Pipfile too large to audit."]
+                return set(), [f"{manifest} too large to audit."]
             text = path.read_text(encoding="utf-8-sig", errors="replace")
         except (OSError, UnicodeError) as exc:
-            return set(), [f"Cannot read Pipfile: {exc}"]
+            return set(), [f"Cannot read {manifest}: {exc}"]
         names: set[str] = set()
         in_packages = False
         for raw in text.splitlines():
@@ -1693,23 +1757,24 @@ class DependencyAudit:
         # Audit primary dependency manifest
         dep = inspection.dependency
         if dep:
+            dep_name = Path(dep).name
             if dep.endswith(".txt"):
                 found, issues = self._requirements(inspection.root, manifest=dep)
                 declared.update(found)
                 warnings.extend(issues)
-            elif dep == "pyproject.toml":
-                found, issues = self._pyproject(inspection.root)
+            elif dep_name == "pyproject.toml":
+                found, issues = self._pyproject(inspection.root, manifest=dep)
                 declared.update(found)
                 warnings.extend(issues)
-            elif dep in ("setup.cfg", "setup.py"):
+            elif dep_name in ("setup.cfg", "setup.py"):
                 found, issues = self._setup_cfg_or_py(inspection.root, manifest=dep)
                 declared.update(found)
                 warnings.extend(issues)
-            elif dep == "Pipfile":
-                found, issues = self._pipfile(inspection.root)
+            elif dep_name == "Pipfile":
+                found, issues = self._pipfile(inspection.root, manifest=dep)
                 declared.update(found)
                 warnings.extend(issues)
-            elif dep in ("environment.yml", "environment.yaml"):
+            elif dep_name in ("environment.yml", "environment.yaml"):
                 found, issues = self._environment_yml(inspection.root, manifest=dep)
                 declared.update(found)
                 warnings.extend(issues)
@@ -2109,14 +2174,17 @@ class Inspector:
         lang = detect_project_language(root, selected)
         if lang == "nodejs":
             return inspect_nodejs_project(root, selected)
-        elif lang == "go":
-            return inspect_go_project(root, selected)
-        elif lang == "rust":
-            return inspect_rust_project(root, selected)
-        elif lang == "java":
-            return inspect_java_project(root, selected)
-        elif lang == "dotnet":
-            return inspect_dotnet_project(root, selected)
+        elif lang in ("go", "rust", "java", "dotnet"):
+            insp = {
+                "go": inspect_go_project,
+                "rust": inspect_rust_project,
+                "java": inspect_java_project,
+                "dotnet": inspect_dotnet_project,
+            }[lang](root, selected)
+            fe = _detect_companion_frontend(root)
+            if fe:
+                return dataclasses.replace(insp, frontend_dir=fe[0], frontend_dist=fe[1])
+            return insp
         elif lang == "static":
             return inspect_static_project(root, selected)
 
@@ -2179,15 +2247,20 @@ class Inspector:
         elif imports & {"mlflow", "sklearn", "torch", "tensorflow", "xgboost"}:
             mode = Mode.MLOPS
         warnings = list(failures[:4])
-        dependency = _deps(root)
+        dependency = _deps(root, chosen.path)
         if dependency is None:
-            warnings.append("No requirements.txt or pyproject.toml at project root. Review dependency handling before building.")
-        if chosen.framework == "fastapi" and dependency == "requirements.txt":
-            req_text = (root / "requirements.txt").read_text(encoding="utf-8", errors="replace").lower()
+            warnings.append("No requirements.txt or pyproject.toml found at project root or backend folder. Review dependency handling before building.")
+        if chosen.framework == "fastapi" and dependency and dependency.endswith(".txt"):
+            req_text = (root / dependency).read_text(encoding="utf-8", errors="replace").lower()
             if "uvicorn" not in req_text:
-                warnings.append("FastAPI requires uvicorn in requirements.txt for the generated launch command.")
+                warnings.append(f"FastAPI requires uvicorn in {dependency} for the generated launch command.")
+        fe = _detect_companion_frontend(root)
         LOG.info("project inspection complete: %d Python files; framework=%s", len(paths), chosen.framework)
-        return Inspection(root, chosen, dependency, mode, ranked[:8], len(paths), tuple(warnings))
+        return Inspection(
+            root, chosen, dependency, mode, ranked[:8], len(paths), tuple(warnings),
+            frontend_dir=fe[0] if fe else None,
+            frontend_dist=fe[1] if fe else "dist",
+        )
 
 
 # ---------- Auto Docker RC10 — Predictive Resource Budgeting & Accelerator Policies ----------
@@ -2728,6 +2801,32 @@ class AcceleratorPolicy:
 
 # ---------- Workload planning ----------
 
+def _resolve_python_module_target(root: Path, entry_rel: str, imports: frozenset[str] | set[str] = frozenset()) -> tuple[str, str]:
+    """Resolve (app_dir, dotted_module) for a Python entrypoint.
+
+    Walks up package directories (containing __init__.py or imported by name in
+    the entrypoint) so nested packages like `backend/app/main.py` resolve to
+    `app_dir="backend", module="app.main"` instead of breaking `app.*` imports
+    with `--app-dir backend/app`.
+    """
+    entry_path = Path(entry_rel)
+    module_parts = [entry_path.stem]
+    parent = entry_path.parent
+    while parent.as_posix() not in ("", "."):
+        dir_name = parent.name
+        if not dir_name.isidentifier():
+            break
+        has_init = (root / parent / "__init__.py").is_file()
+        imported_pkg = dir_name in imports
+        if has_init or imported_pkg:
+            module_parts.insert(0, dir_name)
+            parent = parent.parent
+        else:
+            break
+    app_dir = parent.as_posix() if parent.as_posix() not in ("", ".") else "."
+    return app_dir, ".".join(module_parts)
+
+
 class Planner:
     def build(self, settings: Settings, inspection: Inspection) -> Plan:
         mode = inspection.detected_mode if settings.mode == Mode.AUTO else settings.mode
@@ -2770,10 +2869,9 @@ class Planner:
         if kind == "web" and port is None:
             raise OpsError("Web applications need a port; set 'port 8080' or --port 8080.")
         entry = inspection.entry.path
-        # --app-dir lets Uvicorn import a selected file under a directory with
-        # spaces, dashes, or no __init__.py, without executing it during inspection.
-        entry_path = Path(entry)
-        app_directory = entry_path.parent.as_posix()
+        app_directory, dotted_module = _resolve_python_module_target(
+            inspection.root, entry, inspection.entry.imports
+        )
         app_var = getattr(inspection.entry, "app_var", "app") or "app"
 
         if lang == "nodejs":
@@ -2792,10 +2890,11 @@ class Planner:
         elif lang == "static":
             command = ("nginx", "-g", "daemon off;")
         elif f == "fastapi":
-            command = ("python", "-m", "uvicorn", f"{entry_path.stem}:{app_var}", "--app-dir", app_directory,
+            command = ("python", "-m", "uvicorn", f"{dotted_module}:{app_var}", "--app-dir", app_directory,
                        "--host", "0.0.0.0", "--port", str(port))
         elif f == "flask":
-            command = ("python", "-m", "flask", "--app", f"{entry}:{app_var}", "run",
+            flask_target = f"{dotted_module}:{app_var}" if "." in dotted_module else f"{entry}:{app_var}"
+            command = ("python", "-m", "flask", "--app", flask_target, "run",
                        "--host", "0.0.0.0", "--port", str(port))
         elif f == "streamlit":
             command = ("python", "-m", "streamlit", "run", entry, "--server.address=0.0.0.0", f"--server.port={port}")
@@ -3114,22 +3213,26 @@ class Renderer:
             )
         else:
             requirements = i.dependency
+            req_name = Path(requirements).name if requirements else ""
+            req_parent = Path(requirements).parent.as_posix() if requirements else "."
+            if requirements and not re.fullmatch(r"[A-Za-z0-9_./-]+", requirements):
+                raise OpsError(f"Invalid dependency filename: {requirements}")
             if requirements and requirements.endswith(".txt"):
-                if not re.fullmatch(r"[A-Za-z0-9_./-]+", requirements):
-                    raise OpsError(f"Invalid dependency filename: {requirements}")
                 # Local -r includes and editable installs must remain available for pip.
                 quoted_req = shlex.quote(requirements)
                 setup = ("COPY . /build\n"
                          f"RUN /opt/venv/bin/python -m pip install --no-cache-dir -r {quoted_req}")
-            elif requirements in ("pyproject.toml", "setup.py", "setup.cfg"):
+            elif req_name in ("pyproject.toml", "setup.py", "setup.cfg"):
+                install_target = "." if req_parent in ("", ".") else shlex.quote(f"./{req_parent}")
                 setup = ("COPY . /build\n"
-                         "RUN /opt/venv/bin/python -m pip install --no-cache-dir .")
-            elif requirements == "Pipfile":
+                         f"RUN /opt/venv/bin/python -m pip install --no-cache-dir {install_target}")
+            elif req_name == "Pipfile":
+                cd_prefix = f"cd {shlex.quote(req_parent)} && " if req_parent not in ("", ".") else ""
                 setup = ("COPY . /build\n"
                          "RUN /opt/venv/bin/python -m pip install --no-cache-dir pipenv && "
-                         "/opt/venv/bin/pipenv requirements > /tmp/req.txt && "
+                         f"{cd_prefix}/opt/venv/bin/pipenv requirements > /tmp/req.txt && "
                          "/opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/req.txt")
-            elif requirements in ("environment.yml", "environment.yaml"):
+            elif req_name in ("environment.yml", "environment.yaml"):
                 setup = ("COPY . /build\n"
                          "RUN /opt/venv/bin/python -m pip install --no-cache-dir pyyaml && "
                          "/opt/venv/bin/python -c \"import yaml, subprocess, sys; data=yaml.safe_load(open('" + requirements + "')); "
@@ -3152,27 +3255,51 @@ class Renderer:
                 setup = "\n".join(commands)
             else:
                 setup = "# No dependency manifest detected; no external Python packages installed."
+            app_dir, _ = _resolve_python_module_target(i.root, i.entry.path, i.entry.imports)
+            pythonpath_val = (
+                f"/app/{app_dir}:/app"
+                if app_dir not in ("", ".") and re.fullmatch(r"[A-Za-z0-9_./-]+", app_dir)
+                else "/app"
+            )
+            fe_stage = ""
+            fe_copy_app = ""
+            fe_copy_nonroot = ""
+            if i.frontend_dir and re.fullmatch(r"[A-Za-z0-9_.-]+", i.frontend_dir) and re.fullmatch(r"[A-Za-z0-9_.-]+", i.frontend_dist):
+                fe_stage = (
+                    f"# Full-stack monorepo: build {i.frontend_dir}/ assets in isolated Node stage\n"
+                    "FROM node:20-alpine AS frontend-builder\n"
+                    "WORKDIR /frontend\n"
+                    f"COPY {i.frontend_dir}/package*.json ./\n"
+                    "RUN npm ci || npm install\n"
+                    f"COPY {i.frontend_dir}/ ./\n"
+                    "RUN npm run build\n\n"
+                )
+                fe_copy_app = f"COPY --from=frontend-builder --chown=app:app /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
+                fe_copy_nonroot = f"COPY --from=frontend-builder /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
             dockerfile = (
                 f"# syntax=docker/dockerfile:1\n"
                 f"ARG PYTHON_IMAGE={base}\n"
+                f"{fe_stage}"
                 "FROM ${PYTHON_IMAGE} AS builder\n"
                 "ENV PIP_DISABLE_PIP_VERSION_CHECK=1\n"
                 "WORKDIR /build\n"
                 "RUN python -m venv /opt/venv\n"
                 f"{setup}\n\n"
                 "FROM ${PYTHON_IMAGE} AS runtime\n"
-                "ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/app PATH=/opt/venv/bin:$PATH\n"
+                f"ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH={pythonpath_val} PATH=/opt/venv/bin:$PATH\n"
                 "WORKDIR /app\n"
                 + (
                     "RUN addgroup -S app && adduser -S app -G app && chown app:app /app\n"
                     "ENV HOME=/home/app\n"
                     "COPY --from=builder /opt/venv /opt/venv\n"
                     "COPY --chown=app:app . /app\n"
+                    f"{fe_copy_app}"
                     "USER app\n"
                     if "alpine" in base
                     else (
                         "COPY --from=builder /opt/venv /opt/venv\n"
                         "COPY . /app\n"
+                        f"{fe_copy_nonroot}"
                         "USER nonroot\n"
                         if ("distroless" in base or "chainguard" in base)
                         else (
@@ -3180,6 +3307,7 @@ class Renderer:
                             "ENV HOME=/home/app\n"
                             "COPY --from=builder /opt/venv /opt/venv\n"
                             "COPY --chown=app:app . /app\n"
+                            f"{fe_copy_app}"
                             "USER app\n"
                         )
                     )
@@ -15454,6 +15582,63 @@ except ImportError:
                 OutputManager(repo).write(Renderer().files(plan))
                 ok, rows = OfflineDeploymentAudit.evaluate(repo)
                 self.assertTrue(ok, f"Offline audit failed for Static Web: {rows}")
+
+        def test_rc14_fullstack_monorepo_nested_manifest_package_and_frontend(self):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "backend" / "app").mkdir(parents=True)
+                (repo / "frontend").mkdir(parents=True)
+                (repo / "backend" / "requirements.txt").write_text("fastapi>=0.110\nuvicorn>=0.29\n")
+                (repo / "backend" / "app" / "__init__.py").write_text("")
+                (repo / "backend" / "app" / "core.py").write_text("VALUE = 42\n")
+                (repo / "backend" / "app" / "main.py").write_text(
+                    "from fastapi import FastAPI\n"
+                    "from app.core import VALUE\n"
+                    "app = FastAPI()\n"
+                )
+                (repo / "frontend" / "package.json").write_text(
+                    '{"name": "ui", "scripts": {"build": "vite build"}, "devDependencies": {"vite": "^5.0.0"}}'
+                )
+
+                target = target_for(str(repo))
+                insp = Inspector().inspect(target)
+                self.assertEqual(insp.dependency, "backend/requirements.txt")
+                self.assertEqual(insp.frontend_dir, "frontend")
+                self.assertEqual(insp.frontend_dist, "dist")
+
+                dep_report = DependencyAudit().report(insp)
+                self.assertEqual(dep_report.possible_missing, ())
+
+                plan = Planner().build(Settings(target), insp)
+                self.assertIn("app.main:app", plan.command)
+                self.assertIn("--app-dir", plan.command)
+                self.assertEqual(plan.command[plan.command.index("--app-dir") + 1], "backend")
+
+                files = Renderer().files(plan)
+                df = files["Dockerfile"]
+                self.assertIn("pip install --no-cache-dir -r backend/requirements.txt", df)
+                self.assertIn("PYTHONPATH=/app/backend:/app", df)
+                self.assertIn("FROM node:20-alpine AS frontend-builder", df)
+                self.assertIn("COPY --from=frontend-builder --chown=app:app /frontend/dist /app/frontend/dist", df)
+
+                OutputManager(repo).write(files)
+                ok, rows = OfflineDeploymentAudit.evaluate(repo)
+                self.assertTrue(ok, f"Offline audit failed for full-stack monorepo: {rows}")
+
+        def test_rc14_nested_pyproject_toml_discovery(self):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir).resolve()
+                (repo / "api").mkdir()
+                (repo / "api" / "pyproject.toml").write_text(
+                    '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["fastapi", "uvicorn"]\n'
+                )
+                (repo / "api" / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+                target = target_for(str(repo))
+                insp = Inspector().inspect(target)
+                self.assertEqual(insp.dependency, "api/pyproject.toml")
+                plan = Planner().build(Settings(target), insp)
+                files = Renderer().files(plan)
+                self.assertIn("pip install --no-cache-dir ./api", files["Dockerfile"])
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
