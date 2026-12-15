@@ -10243,6 +10243,331 @@ class ResourceCleaner:
     def plan_cleanup(
         cls,
         mode: str,
+        target_project: str | None = None,
+        run_id: str | None = None,
+        preserve_volumes: bool = True,
+        resources: list[CleanableResource] | None = None,
+        prefix: list[str] | None = None,
+    ) -> CleanupPlan:
+        """Constructs an explicit cleanup plan adhering to ownership safety rules."""
+        if resources is None:
+            resources = cls.scan(prefix=prefix)
+
+        target_ids = cls.get_project_identifiers(target_project) if target_project else set()
+
+        to_clean_containers: list[CleanableResource] = []
+        to_clean_images: list[CleanableResource] = []
+        to_clean_networks: list[CleanableResource] = []
+        to_clean_volumes: list[CleanableResource] = []
+        protected_volumes: list[CleanableResource] = []
+
+        for r in resources:
+            match = False
+            if mode == "test":
+                if run_id:
+                    match = (
+                        r.labels.get("com.auto_docker.run_id") == run_id
+                        or (target_ids and (r.project in target_ids or r.project == target_project))
+                        or (run_id in r.name)
+                    )
+                else:
+                    match = r.is_test
+            elif mode == "project":
+                if target_ids:
+                    generic_names = {"app", "api", "backend", "tmp", "dev", "test", "src", "bin"}
+                    match = (
+                        (r.project in target_ids)
+                        or any(
+                            r.name == t or (t.lower() not in generic_names and len(t) > 3 and (r.name.startswith(f"{t}-") or r.name.startswith(f"{t}_")))
+                            for t in target_ids
+                        )
+                    )
+            elif mode == "orphan":
+                match = r.is_orphan
+
+            if not match:
+                continue
+
+            if r.kind == "container":
+                to_clean_containers.append(r)
+            elif r.kind == "image":
+                to_clean_images.append(r)
+            elif r.kind == "network":
+                to_clean_networks.append(r)
+            elif r.kind == "volume":
+                if preserve_volumes and not (mode == "test" and r.is_test):
+                    protected_volumes.append(r)
+                else:
+                    to_clean_volumes.append(r)
+
+        return CleanupPlan(
+            mode=mode,
+            target_project=target_project,
+            containers=tuple(to_clean_containers),
+            images=tuple(to_clean_images),
+            networks=tuple(to_clean_networks),
+            volumes=tuple(to_clean_volumes),
+            protected_volumes=tuple(protected_volumes),
+        )
+
+    @classmethod
+    def format_plan_preview(cls, plan: CleanupPlan) -> str:
+        """Generates clear, human-readable preview text for operator review."""
+        mode_titles = {
+            "test": "Temporary Test Resources",
+            "project": f"Project Resources ({plan.target_project or 'Selected Project'})",
+            "orphan": "Orphaned Resources & Leftovers",
+        }
+        lines = [
+            "=" * 80,
+            "Auto Docker Resource Cleaner — Cleanup Plan Preview",
+            "=" * 80,
+            f"Mode                 : {mode_titles.get(plan.mode, plan.mode)}",
+            f"Containers to remove : {len(plan.containers)}",
+            f"Images to remove     : {len(plan.images)}",
+            f"Networks to remove   : {len(plan.networks)}",
+            f"Volumes to remove    : {len(plan.volumes)}",
+            f"Volumes protected    : {len(plan.protected_volumes)} (User data preserved by default)",
+            "-" * 80,
+        ]
+        if plan.total_count == 0:
+            lines.append("  (No matching cleanable resources found; system is already clean)")
+        else:
+            if plan.containers:
+                lines.append("Containers to remove:")
+                for c in plan.containers:
+                    lines.append(f"  - {c.name} (ID: {c.id[:12]}, Status: {c.status})")
+            if plan.images:
+                lines.append("Images to remove:")
+                for img in plan.images:
+                    lines.append(f"  - {img.name} (ID: {img.id[:12]})")
+            if plan.networks:
+                lines.append("Networks to remove:")
+                for net in plan.networks:
+                    lines.append(f"  - {net.name} (ID: {net.id[:12]})")
+            if plan.volumes:
+                lines.append("Volumes to remove:")
+                for vol in plan.volumes:
+                    lines.append(f"  - {vol.name}")
+            if plan.protected_volumes:
+                lines.append("Protected Volumes (Will NOT be deleted):")
+                for vol in plan.protected_volumes:
+                    lines.append(f"  [PROTECTED] {vol.name}")
+        lines.append("=" * 80)
+        return "\n".join(lines)
+
+    @classmethod
+    def execute(cls, plan: CleanupPlan, prefix: list[str] | None = None) -> CleanupResult:
+        """Executes the cleanup plan authoritatively, verifying actual deletion of every resource."""
+        if not (plan.containers or plan.networks or plan.images or plan.volumes):
+            return CleanupResult(
+                success=True,
+                cleaned=(),
+                failed=(),
+                leftovers=(),
+                message="Successfully cleaned 0 resources."
+            )
+
+        cleaned: list[CleanableResource] = []
+        failed: list[tuple[CleanableResource, str]] = []
+
+        # 1. Stop and remove containers (never use -v so anonymous volumes are protected)
+        for c in plan.containers:
+            cls._run_docker(["stop", "-t", "3", c.id], prefix=prefix, timeout=15)
+            rm_res = cls._run_docker(["rm", "-f", c.id], prefix=prefix, timeout=15)
+            if rm_res.returncode == 0:
+                cleaned.append(c)
+            else:
+                err = (rm_res.stderr or rm_res.stdout or f"exit code {rm_res.returncode}").strip()
+                if "no such container" in err.lower():
+                    cleaned.append(c)
+                else:
+                    failed.append((c, f"container rm failed: {err}"))
+
+        # 2. Remove networks
+        for n in plan.networks:
+            net_res = cls._run_docker(["network", "rm", n.id], prefix=prefix, timeout=15)
+            if net_res.returncode == 0:
+                cleaned.append(n)
+            else:
+                err = (net_res.stderr or net_res.stdout or f"exit code {net_res.returncode}").strip()
+                if "no such network" in err.lower() or "not found" in err.lower():
+                    cleaned.append(n)
+                else:
+                    failed.append((n, f"network rm failed: {err}"))
+
+        # 3. Remove images
+        for img in plan.images:
+            img_res = cls._run_docker(["rmi", "-f", img.name if ":" in img.name else img.id], prefix=prefix, timeout=20)
+            if img_res.returncode == 0:
+                cleaned.append(img)
+            else:
+                err = (img_res.stderr or img_res.stdout or f"exit code {img_res.returncode}").strip()
+                if "no such image" in err.lower() or "not found" in err.lower():
+                    cleaned.append(img)
+                else:
+                    failed.append((img, f"image rmi failed: {err}"))
+
+        # 4. Remove volumes (if scheduled)
+        for vol in plan.volumes:
+            vol_res = cls._run_docker(["volume", "rm", "-f", vol.name], prefix=prefix, timeout=15)
+            if vol_res.returncode == 0:
+                cleaned.append(vol)
+            else:
+                err = (vol_res.stderr or vol_res.stdout or f"exit code {vol_res.returncode}").strip()
+                if "no such volume" in err.lower() or "not found" in err.lower():
+                    cleaned.append(vol)
+                else:
+                    failed.append((vol, f"volume rm failed: {err}"))
+
+        # 5. Authoritatively re-scan to verify that targeted resources are truly gone
+        post_scan = cls.scan(prefix=prefix)
+        remaining_ids = {r.id for r in post_scan} | {r.name for r in post_scan}
+        leftovers: list[CleanableResource] = []
+
+        for item in plan.containers:
+            if item.id in remaining_ids or item.name in remaining_ids:
+                leftovers.append(item)
+        for item in plan.networks:
+            if item.id in remaining_ids or item.name in remaining_ids:
+                leftovers.append(item)
+        for item in plan.images:
+            if item.id in remaining_ids or item.name in remaining_ids:
+                leftovers.append(item)
+            else:
+                insp = cls._run_docker(["image", "inspect", item.name], prefix=prefix, timeout=5)
+                if insp.returncode == 0:
+                    leftovers.append(item)
+        for item in plan.volumes:
+            if item.name in remaining_ids:
+                leftovers.append(item)
+
+        success = (len(failed) == 0 and len(leftovers) == 0)
+        summary_msg = (
+            f"Successfully cleaned {len(cleaned)} resources; 0 leftovers."
+            if success
+            else f"Cleanup incomplete: {len(failed)} failed operations, {len(leftovers)} lingering resources."
+        )
+        return CleanupResult(
+            success=success,
+            cleaned=tuple(cleaned),
+            failed=tuple(failed),
+            leftovers=tuple(leftovers),
+            message=summary_msg,
+        )
+
+    @classmethod
+    def clean_test_resources(
+        cls,
+        run_id: str | None = None,
+        project_name: str | None = None,
+        prefix: list[str] | None = None,
+        root_dir: Path | None = None,
+    ) -> tuple[bool, str]:
+        """Convenience method for automated test teardown.
+        Attempts compose down if compose.yaml exists, then authoritatively
+        cleans and verifies removal of all test resources.
+        """
+        errs: list[str] = []
+
+        # 1. If root_dir and compose.yaml exist, try compose down first
+        if root_dir and (root_dir / "compose.yaml").is_file():
+            compose_file = str(root_dir / "compose.yaml")
+            proj = project_name or (f"autodocker_live_{run_id}" if run_id else None)
+            cmd = ["compose"]
+            if proj:
+                cmd.extend(["-p", proj])
+            cmd.extend(["-f", compose_file, "down", "--volumes", "--remove-orphans", "-t", "5"])
+            down_res = cls._run_docker(cmd, prefix=prefix, timeout=60)
+            if down_res.returncode != 0:
+                err_text = (down_res.stderr or down_res.stdout or f"exit code {down_res.returncode}").strip()
+                errs.append(f"compose down failed: {err_text}")
+
+        # 2. Plan and execute removal of all matching test resources
+        plan = cls.plan_cleanup(mode="test", target_project=project_name, run_id=run_id, preserve_volumes=False, prefix=prefix)
+        result = cls.execute(plan, prefix=prefix)
+
+        if errs or not result.success:
+            fail_details = [f"{r.kind} {r.name}: {msg}" for r, msg in result.failed]
+            leftover_details = [f"{r.kind} {r.name} ({r.id})" for r in result.leftovers]
+            all_errs = errs + fail_details
+            if leftover_details:
+                all_errs.append(f"lingering resources: {', '.join(leftover_details)}")
+            return False, "; ".join(all_errs)
+
+        return True, "all project resources cleanly removed and verified"
+
+
+class LiveAcceptanceTest:
+    """Safe, reproducible live Docker acceptance test with full lifecycle execution."""
+
+    @staticmethod
+    def _is_local_docker_endpoint(endpoint: str) -> tuple[bool, str]:
+        """Evaluates whether a Docker host endpoint string represents a local Docker Engine."""
+        clean = endpoint.strip()
+        if not clean:
+            return True, "default local socket"
+        low = clean.lower()
+        if low.startswith("ssh://"):
+            return False, f"SSH remote daemon ({clean})"
+        if low.startswith("unix://") or low.startswith("/"):
+            return True, f"local Unix domain socket ({clean})"
+        if low.startswith("npipe://") or low.startswith(r"\\.\pipe"):
+            return True, f"local Windows named pipe ({clean})"
+        if low.startswith("tcp://") or low.startswith("http://") or low.startswith("https://"):
+            body = clean.split("://", 1)[1]
+            host = body.split(":", 1)[0].strip("[]")
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return True, f"local loopback endpoint ({clean})"
+            return False, f"remote network host ({clean})"
+        if ":" in clean and not clean.startswith(("\\", "/")):
+            host = clean.split(":", 1)[0].strip("[]")
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return True, f"local loopback endpoint ({clean})"
+            return False, f"remote network host ({clean})"
+        return False, f"unrecognized/remote endpoint ({clean})"
+
+    @classmethod
+    def verify_docker_endpoint(cls, context: str | None = None, docker_cli: str | None = None) -> tuple[bool, str, str | None]:
+        """Determines and verifies the effective Docker endpoint, rejecting remote daemons."""
+        # 1. Environment variable override: DOCKER_HOST
+        docker_host = os.environ.get("DOCKER_HOST", "").strip()
+        if docker_host:
+            is_local, reason = cls._is_local_docker_endpoint(docker_host)
+            if not is_local:
+                return (
+                    False,
+                    f"Remote Docker Engine detected via DOCKER_HOST={docker_host} ({reason}).\n"
+                    "Live acceptance test requires the local Docker daemon because local HTTP readiness\n"
+                    "verification (http://127.0.0.1:<port>) directly probes the local network stack.\n"
+                    "Unset DOCKER_HOST or configure it to point to a local Docker Engine.",
+                    None,
+                )
+
+        cli = docker_cli or shutil.which("docker")
+        effective_context = context or os.environ.get("DOCKER_CONTEXT")
+
+        if not cli:
+            if effective_context and effective_context not in ("default",):
+                return (
+                    False,
+                    f"Remote Docker context '{effective_context}' is unsupported for live-test.\n"
+                    "Live acceptance test requires the local Docker daemon because local HTTP readiness\n"
+                    "verification (http://127.0.0.1:<port>) directly probes the local network stack.\n"
+                    "Run live-test against the local Docker host or omit --docker-context.",
+                    effective_context,
+                )
+            return True, "local engine (docker CLI not found; handled by probe)", effective_context
+
+        # 2. Determine active context if omitted
+        if not effective_context:
+            try:
+                show_res = subprocess.run(
+                    [cli, "context", "show"],
+                    capture_output=True, text=True, timeout=5, check=False,
+                )
+                if show_res.returncode == 0 and show_res.stdout.strip():
+                    effective_context = show_res.stdout.strip()
                 elif show_res.returncode != 0:
                     detail = (show_res.stderr or show_res.stdout or f"exit code {show_res.returncode}").strip()
                     return False, f"BLOCKED: Failed to determine active Docker context ({detail}).", None
