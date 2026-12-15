@@ -1186,9 +1186,12 @@ def detect_python_version_and_image(root: Path, imports: frozenset[str] | set[st
     if ppt.is_file():
         try:
             txt = ppt.read_text(encoding="utf-8", errors="replace")[:100_000]
-            m = re.search(r'(?:requires-python|python_version)\s*=\s*["\'](?:[><=~^ ]*)(3\.\d+)', txt)
+            m = re.search(r'(?:requires-python|python_version)\s*=\s*["\']\s*([><=~^]*)\s*(3\.\d+)', txt)
             if m:
-                ver = m.group(1)
+                op, ver = m.group(1), m.group(2)
+                minor = int(ver.split(".")[1])
+                if op in (">=", ">", "^") and minor < 12:
+                    return "python:3.12-slim-bookworm", f"Auto-detected Python 3.12 (satisfies {op}{ver} in pyproject.toml)"
                 return f"python:{ver}-slim-bookworm", f"Auto-detected Python {ver} from pyproject.toml"
         except Exception:
             pass
@@ -6682,7 +6685,7 @@ class SmartPresenter:
             "=" * 80,
             "AUTO DOCKER -- Zero-Friction Project Launcher (SMART Mode)",
             "=" * 80,
-            "Welcome! Run any Python application or Docker stack with zero container knowledge.",
+            "Welcome! Run any application (Python, Node.js, Go, Rust, Java, .NET, Static) or Docker stack with zero container knowledge.",
         ]
         if current_project:
             lines.append(f"Current Project: {current_project}")
@@ -8137,6 +8140,11 @@ class Console:
                 return True
 
             if cmd == "8":
+                insp = self._inspect()
+                if insp.dependency is not None:
+                    print(f"\nProject already has '{insp.dependency}' — STRICT mode is required (dependency inference is only for projects without a manifest).")
+                    self.render_wizard()
+                    return True
                 curr = getattr(self.settings, 'dependency_mode', 'strict')
                 next_mode = 'infer' if curr != 'infer' else 'strict'
                 self.execute(f"deps {next_mode}")
@@ -8356,6 +8364,13 @@ class Console:
             "gpu": self.settings.gpu,
             "replicas": getattr(self.settings, "replicas", 1),
         })
+        probe = DockerHostProbe.probe(context=self.settings.docker_context)
+        if not probe.cli_installed:
+            print("\nRunning offline deployment audit on generated files...")
+            OfflineDeploymentAudit.print_report(root)
+            self.smart_stage = "home"
+            self.render_smart()
+            return
         self.smart_stage = "result"
         self.render_smart()
 
@@ -9458,7 +9473,8 @@ class Console:
         return True
 
     def loop(self) -> None:
-        self.print_workbench_menu()
+        if self.ui_mode == "menu":
+            self.print_workbench_menu()
         while True:
             try:
                 # One central input reader: zero nested input() calls anywhere in Auto Docker
