@@ -5712,7 +5712,7 @@ pub fn run_cli(args: &[String]) -> Result<(), OpsError> {
             let inspection = Inspector::inspect(&s.target, s.explicit_entry.as_deref())?;
             let plan = Planner::build(s, inspection)?;
             let (chart_name, chart_files) = Renderer::helm_chart(&plan);
-            let chart_root = cwd.join(".opsforge").join("helm").join(&chart_name);
+            let chart_root = s.target.root.join(".opsforge").join("helm").join(&chart_name);
             for (rel, content) in &chart_files {
                 let dest = chart_root.join(rel);
                 if let Some(parent) = dest.parent() {
@@ -5731,7 +5731,7 @@ pub fn run_cli(args: &[String]) -> Result<(), OpsError> {
             let content = if cmd == "k8s" { Renderer::k8s(&plan) } else { Renderer::ci(&plan) };
             let fname = if cmd == "k8s" { "k8s-deployment.yaml" } else { "github-ci.yml" };
             println!("--- {} ---\n{}", fname, content);
-            let out_dir = cwd.join(".opsforge");
+            let out_dir = s.target.root.join(".opsforge");
             let _ = fs::create_dir_all(&out_dir);
             let _ = fs::write(out_dir.join(fname), &content);
             println!("Generated {}", out_dir.join(fname).display());

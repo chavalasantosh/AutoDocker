@@ -3227,9 +3227,18 @@ def yaml_dump(value: Any, depth: int = 0) -> str:
         for k, v in value.items():
             if not re.fullmatch(r"[A-Za-z_][\w-]*", str(k)):
                 raise OpsError(f"Unsafe YAML key: {k}")
-            if isinstance(v, (dict, list)):
-                lines.append(f"{pad}{k}:")
-                lines.append(yaml_dump(v, depth + 2))
+            if isinstance(v, dict):
+                if not v:
+                    lines.append(f"{pad}{k}: {{}}")
+                else:
+                    lines.append(f"{pad}{k}:")
+                    lines.append(yaml_dump(v, depth + 2))
+            elif isinstance(v, list):
+                if not v:
+                    lines.append(f"{pad}{k}: []")
+                else:
+                    lines.append(f"{pad}{k}:")
+                    lines.append(yaml_dump(v, depth + 2))
             else:
                 lines.append(f"{pad}{k}: {_yaml_scalar(v)}")
     elif isinstance(value, list):
@@ -3590,6 +3599,7 @@ class Renderer:
             "init": True,
             "security_opt": ["no-new-privileges:true"],
             "cap_drop": ["ALL"],
+            **({"cap_add": ["CHOWN", "NET_BIND_SERVICE", "SETGID", "SETUID"]} if lang == "static" else {}),
             "stop_grace_period": "30s",
             "environment": ({"NODE_ENV": "production"} if lang == "nodejs" else {"PYTHONUNBUFFERED": "1"} if lang == "python" else {}),
             "logging": {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
