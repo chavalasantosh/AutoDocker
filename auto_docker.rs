@@ -1263,7 +1263,15 @@ pub fn detect_project_language(root: &Path, selected: Option<&str>) -> ProjectLa
     if root.join("pom.xml").is_file() || root.join("build.gradle").is_file() || root.join("build.gradle.kts").is_file() || root.join("mvnw").is_file() || root.join("gradlew").is_file() {
         return ProjectLanguage::Java;
     }
-    if root.join("requirements.txt").is_file() || root.join("pyproject.toml").is_file() || root.join("Pipfile").is_file() || root.join("environment.yml").is_file() {
+    if root.join("requirements.txt").is_file()
+        || root.join("pyproject.toml").is_file()
+        || root.join("Pipfile").is_file()
+        || root.join("environment.yml").is_file()
+        || ["backend", "api", "server"].iter().any(|sub| {
+            root.join(sub).join("requirements.txt").is_file()
+                || root.join(sub).join("pyproject.toml").is_file()
+        })
+    {
         return ProjectLanguage::Python;
     }
 
@@ -1411,7 +1419,7 @@ fn inspect_go(root: &Path, selected: Option<&str>) -> Result<Inspection, OpsErro
     }
 
     let entrypoint = selected.map(|s| s.to_string()).unwrap_or_else(|| {
-        for candidate in &["main.go", "cmd/main.go", "app.go", "server.go"] {
+        for candidate in &["main.go", "cmd/main.go", "cmd/server/main.go", "cmd/api/main.go", "cmd/app/main.go", "app.go", "server.go"] {
             if root.join(candidate).is_file() {
                 return candidate.to_string();
             }
@@ -2428,8 +2436,31 @@ impl Planner {
         } else {
             match lang {
                 ProjectLanguage::NodeJs => {
-                    if inspection.root.join("package.json").is_file() {
-                        vec!["npm".to_string(), "start".to_string()]
+                    let pkg_file = inspection.root.join("package.json");
+                    if pkg_file.is_file() {
+                        let raw = fs::read_to_string(&pkg_file).unwrap_or_default();
+                        if raw.contains("\"start\"") {
+                            vec!["npm".to_string(), "start".to_string()]
+                        } else if raw.contains("\"preview\"") {
+                            vec![
+                                "npm".to_string(),
+                                "run".to_string(),
+                                "preview".to_string(),
+                                "--".to_string(),
+                                "--host".to_string(),
+                                "0.0.0.0".to_string(),
+                                "--port".to_string(),
+                                port.unwrap_or(5173).to_string(),
+                            ]
+                        } else if raw.contains("\"serve\"") {
+                            vec!["npm".to_string(), "run".to_string(), "serve".to_string()]
+                        } else if inspection.root.join(&inspection.entry.rel_path).is_file()
+                            && inspection.entry.rel_path != "package.json"
+                        {
+                            vec!["node".to_string(), inspection.entry.rel_path.clone()]
+                        } else {
+                            vec!["npm".to_string(), "start".to_string()]
+                        }
                     } else {
                         vec!["node".to_string(), inspection.entry.rel_path.clone()]
                     }
@@ -2437,7 +2468,16 @@ impl Planner {
                 ProjectLanguage::Go => vec!["/app/app".to_string()],
                 ProjectLanguage::Rust => vec!["/app/app".to_string()],
                 ProjectLanguage::Java => vec!["java".to_string(), "-jar".to_string(), "/app/app.jar".to_string()],
-                ProjectLanguage::Dotnet => vec!["dotnet".to_string(), "app.dll".to_string()],
+                ProjectLanguage::Dotnet => {
+                    let dll = inspection
+                        .dependency
+                        .as_ref()
+                        .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
+                        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'))
+                        .map(|s| format!("{}.dll", s))
+                        .unwrap_or_else(|| "app.dll".to_string());
+                    vec!["dotnet".to_string(), dll]
+                }
                 ProjectLanguage::Static => vec!["nginx".to_string(), "-g".to_string(), "daemon off;".to_string()],
                 ProjectLanguage::Python => match mode {
                     Mode::FastApi => {
@@ -2614,7 +2654,7 @@ impl Renderer {
                 out.push_str("FROM ${NODE_IMAGE} AS runtime\n");
                 out.push_str("ENV NODE_ENV=production\n");
                 out.push_str("WORKDIR /app\n");
-                out.push_str("COPY --from=builder /build /app\n");
+                out.push_str("COPY --from=builder --chown=node:node /build /app\n");
             } else {
                 out.push_str("FROM ${NODE_IMAGE} AS runtime\n");
                 out.push_str("ENV NODE_ENV=production\n");
@@ -2635,6 +2675,15 @@ impl Renderer {
             out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
             out.push_str("# Multi-stage, non-root Go hardened runtime\n\n");
             out.push_str(&format!("ARG GO_IMAGE={}\n", plan.python_image));
+            if let Some(ref fe_dir) = plan.inspection.frontend_dir {
+                out.push_str(&format!("# Full-stack monorepo: build {}/ assets in isolated Node stage\n", fe_dir));
+                out.push_str("FROM node:20-alpine AS frontend-builder\n");
+                out.push_str("WORKDIR /frontend\n");
+                out.push_str(&format!("COPY {}/package*.json ./\n", fe_dir));
+                out.push_str("RUN npm ci || npm install\n");
+                out.push_str(&format!("COPY {}/ ./\n", fe_dir));
+                out.push_str("RUN npm run build\n\n");
+            }
             out.push_str("FROM ${GO_IMAGE} AS builder\n");
             out.push_str("WORKDIR /build\n");
             if plan.inspection.root.join("go.mod").is_file() {
@@ -2642,11 +2691,24 @@ impl Renderer {
                 out.push_str("RUN go mod download || true\n");
             }
             out.push_str("COPY . .\n");
-            out.push_str("RUN CGO_ENABLED=0 GOOS=linux go build -ldflags=\"-w -s\" -o /build/app .\n\n");
+            let go_dir = Path::new(&plan.inspection.entry.rel_path)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let go_pkg = if go_dir.is_empty() || go_dir == "." {
+                ".".to_string()
+            } else {
+                format!("./{}", go_dir)
+            };
+            out.push_str(&format!("RUN CGO_ENABLED=0 GOOS=linux go build -ldflags=\"-w -s\" -o /build/app {}\n\n", go_pkg));
             out.push_str("FROM alpine:3.20 AS runtime\n");
-            out.push_str("RUN addgroup -S app && adduser -S app -G app\n");
+            out.push_str("RUN apk add --no-cache ca-certificates && addgroup -S app && adduser -S app -G app\n");
             out.push_str("WORKDIR /app\n");
-            out.push_str("COPY --from=builder /build/app /app/app\n");
+            out.push_str("COPY --from=builder --chown=app:app /build/app /app/app\n");
+            if let Some(ref fe_dir) = plan.inspection.frontend_dir {
+                let fe_dist = &plan.inspection.frontend_dist;
+                out.push_str(&format!("COPY --from=frontend-builder --chown=app:app /frontend/{} /app/{}/{}\n", fe_dist, fe_dir, fe_dist));
+            }
             if let Some(p) = plan.port {
                 out.push_str(&format!("EXPOSE {}\n", p));
             }
@@ -2661,16 +2723,29 @@ impl Renderer {
             out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
             out.push_str("# Multi-stage, non-root Rust hardened runtime\n\n");
             out.push_str(&format!("ARG RUST_IMAGE={}\n", plan.python_image));
+            if let Some(ref fe_dir) = plan.inspection.frontend_dir {
+                out.push_str(&format!("# Full-stack monorepo: build {}/ assets in isolated Node stage\n", fe_dir));
+                out.push_str("FROM node:20-alpine AS frontend-builder\n");
+                out.push_str("WORKDIR /frontend\n");
+                out.push_str(&format!("COPY {}/package*.json ./\n", fe_dir));
+                out.push_str("RUN npm ci || npm install\n");
+                out.push_str(&format!("COPY {}/ ./\n", fe_dir));
+                out.push_str("RUN npm run build\n\n");
+            }
             out.push_str("FROM ${RUST_IMAGE} AS builder\n");
             out.push_str("WORKDIR /build\n");
             out.push_str("COPY Cargo.toml Cargo.lock* ./\n");
             out.push_str("RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release || true\n");
             out.push_str("COPY . .\n");
-            out.push_str("RUN touch src/*.rs && cargo build --release && (cp target/release/app /build/app 2>/dev/null || (find target/release -maxdepth 1 -type f -executable | head -1 | xargs -I {} cp {} /build/app) || touch /build/app)\n\n");
+            out.push_str("RUN find src -name '*.rs' -exec touch {} + && cargo build --release && (cp target/release/app /build/app 2>/dev/null || (find target/release -maxdepth 1 -type f -executable | head -1 | xargs -I {} cp {} /build/app))\n\n");
             out.push_str("FROM alpine:3.20 AS runtime\n");
-            out.push_str("RUN addgroup -S app && adduser -S app -G app\n");
+            out.push_str("RUN apk add --no-cache ca-certificates && addgroup -S app && adduser -S app -G app\n");
             out.push_str("WORKDIR /app\n");
-            out.push_str("COPY --from=builder /build/app /app/app\n");
+            out.push_str("COPY --from=builder --chown=app:app /build/app /app/app\n");
+            if let Some(ref fe_dir) = plan.inspection.frontend_dir {
+                let fe_dist = &plan.inspection.frontend_dist;
+                out.push_str(&format!("COPY --from=frontend-builder --chown=app:app /frontend/{} /app/{}/{}\n", fe_dist, fe_dir, fe_dist));
+            }
             if let Some(p) = plan.port {
                 out.push_str(&format!("EXPOSE {}\n", p));
             }
@@ -2684,6 +2759,15 @@ impl Renderer {
             let mut out = String::new();
             out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
             out.push_str("# Multi-stage, non-root Java hardened runtime\n\n");
+            if let Some(ref fe_dir) = plan.inspection.frontend_dir {
+                out.push_str(&format!("# Full-stack monorepo: build {}/ assets in isolated Node stage\n", fe_dir));
+                out.push_str("FROM node:20-alpine AS frontend-builder\n");
+                out.push_str("WORKDIR /frontend\n");
+                out.push_str(&format!("COPY {}/package*.json ./\n", fe_dir));
+                out.push_str("RUN npm ci || npm install\n");
+                out.push_str(&format!("COPY {}/ ./\n", fe_dir));
+                out.push_str("RUN npm run build\n\n");
+            }
             out.push_str("FROM eclipse-temurin:21-jdk-alpine AS builder\n");
             out.push_str("WORKDIR /build\n");
             out.push_str("COPY . .\n");
@@ -2691,12 +2775,16 @@ impl Renderer {
             out.push_str("    elif [ -f pom.xml ]; then apk add --no-cache maven && mvn clean package -DskipTests; \\\n");
             out.push_str("    elif [ -f gradlew ]; then chmod +x gradlew && ./gradlew build -x test; \\\n");
             out.push_str("    elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then apk add --no-cache gradle && gradle build -x test; fi\n");
-            out.push_str("RUN find target build/libs -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' 2>/dev/null | head -n 1 | xargs -I {} cp {} /build/app.jar || touch /build/app.jar\n\n");
+            out.push_str("RUN JAR=$(find target build/libs -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' ! -name '*-plain.jar' 2>/dev/null | head -n 1) && test -n \"$JAR\" && cp \"$JAR\" /build/app.jar\n\n");
             out.push_str(&format!("ARG JAVA_IMAGE={}\n", plan.python_image));
             out.push_str("FROM ${JAVA_IMAGE} AS runtime\n");
             out.push_str("RUN addgroup -S app && adduser -S app -G app\n");
             out.push_str("WORKDIR /app\n");
-            out.push_str("COPY --from=builder /build/app.jar /app/app.jar\n");
+            out.push_str("COPY --from=builder --chown=app:app /build/app.jar /app/app.jar\n");
+            if let Some(ref fe_dir) = plan.inspection.frontend_dir {
+                let fe_dist = &plan.inspection.frontend_dist;
+                out.push_str(&format!("COPY --from=frontend-builder --chown=app:app /frontend/{} /app/{}/{}\n", fe_dist, fe_dir, fe_dist));
+            }
             if let Some(p) = plan.port {
                 out.push_str(&format!("EXPOSE {}\n", p));
             }
@@ -2710,6 +2798,15 @@ impl Renderer {
             let mut out = String::new();
             out.push_str(&format!("# Auto Docker v{} generated Dockerfile\n", VERSION));
             out.push_str("# Multi-stage, non-root .NET hardened runtime\n\n");
+            if let Some(ref fe_dir) = plan.inspection.frontend_dir {
+                out.push_str(&format!("# Full-stack monorepo: build {}/ assets in isolated Node stage\n", fe_dir));
+                out.push_str("FROM node:20-alpine AS frontend-builder\n");
+                out.push_str("WORKDIR /frontend\n");
+                out.push_str(&format!("COPY {}/package*.json ./\n", fe_dir));
+                out.push_str("RUN npm ci || npm install\n");
+                out.push_str(&format!("COPY {}/ ./\n", fe_dir));
+                out.push_str("RUN npm run build\n\n");
+            }
             out.push_str("FROM mcr.microsoft.com/dotnet/sdk:8.0-alpine AS builder\n");
             out.push_str("WORKDIR /build\n");
             out.push_str("COPY . .\n");
@@ -2718,6 +2815,10 @@ impl Renderer {
             out.push_str("FROM ${DOTNET_IMAGE} AS runtime\n");
             out.push_str("WORKDIR /app\n");
             out.push_str("COPY --from=builder /build/out /app\n");
+            if let Some(ref fe_dir) = plan.inspection.frontend_dir {
+                let fe_dist = &plan.inspection.frontend_dist;
+                out.push_str(&format!("COPY --from=frontend-builder /frontend/{} /app/{}/{}\n", fe_dist, fe_dir, fe_dist));
+            }
             if let Some(p) = plan.port {
                 out.push_str(&format!("EXPOSE {}\n", p));
             }
@@ -6632,6 +6733,47 @@ pub fn run_self_test() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_130_beta1_polyglot_build_hardening() {
+        // 1. Vite SPA without start script uses preview
+        let dir = make_test_dir("t130_vite");
+        fs::write(
+            dir.join("package.json"),
+            "{\"scripts\":{\"dev\":\"vite\",\"build\":\"vite build\",\"preview\":\"vite preview\"},\"devDependencies\":{\"vite\":\"^5.0.0\"}}",
+        )
+        .unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        assert_eq!(plan.command[0], "npm");
+        assert_eq!(plan.command[1], "run");
+        assert_eq!(plan.command[2], "preview");
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("COPY --from=builder --chown=node:node /build /app"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Go cmd/server/main.go
+        let dir = make_test_dir("t130_go");
+        fs::create_dir_all(dir.join("cmd").join("server")).unwrap();
+        fs::write(dir.join("go.mod"), "module demo\ngo 1.23\n").unwrap();
+        fs::write(dir.join("cmd").join("server").join("main.go"), "package main\nfunc main() {}\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("go build -ldflags=\"-w -s\" -o /build/app ./cmd/server"), "df:\n{}", df);
+        assert!(df.contains("ca-certificates"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 3. .NET BillingService.csproj -> BillingService.dll
+        let dir = make_test_dir("t130_dotnet");
+        fs::write(dir.join("BillingService.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        assert_eq!(plan.command, vec!["dotnet".to_string(), "BillingService.dll".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------------------
     // Execute all 118 regression tests
     // ------------------------------------------------------------------------
@@ -6779,6 +6921,7 @@ pub fn run_self_test() {
     run_test!(test_127_polyglot_static_web_detection_and_dockerfile);
     run_test!(test_128_offline_audit_accepts_polyglot_nonroot_users);
     run_test!(test_129_fullstack_monorepo_nested_manifest_package_and_frontend);
+    run_test!(test_130_beta1_polyglot_build_hardening);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);

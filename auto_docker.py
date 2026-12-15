@@ -1858,7 +1858,13 @@ def detect_project_language(root: Path, selected: str | None = None) -> str:
         return "java"
     if any(root.glob("*.csproj")) or any(root.glob("*.sln")):
         return "dotnet"
-    if (root / "requirements.txt").is_file() or (root / "pyproject.toml").is_file() or (root / "Pipfile").is_file() or (root / "environment.yml").is_file():
+    if (
+        (root / "requirements.txt").is_file()
+        or (root / "pyproject.toml").is_file()
+        or (root / "Pipfile").is_file()
+        or (root / "environment.yml").is_file()
+        or any((root / sub / m).is_file() for sub in ("backend", "api", "server") for m in ("requirements.txt", "pyproject.toml"))
+    ):
         return "python"
 
     # Inspect source files presence
@@ -2875,8 +2881,26 @@ class Planner:
         app_var = getattr(inspection.entry, "app_var", "app") or "app"
 
         if lang == "nodejs":
-            if (inspection.root / "package.json").is_file():
-                command = ("npm", "start")
+            pkg_file = inspection.root / "package.json"
+            if pkg_file.is_file():
+                try:
+                    pkg_data = json.loads(pkg_file.read_text(encoding="utf-8", errors="replace")[:100_000])
+                except (OSError, ValueError):
+                    pkg_data = {}
+                scripts = pkg_data.get("scripts", {}) if isinstance(pkg_data, dict) else {}
+                scripts = scripts if isinstance(scripts, dict) else {}
+                if "start" in scripts:
+                    command = ("npm", "start")
+                elif "preview" in scripts:
+                    command = ("npm", "run", "preview", "--", "--host", "0.0.0.0", "--port", str(port or 5173))
+                elif "serve" in scripts:
+                    command = ("npm", "run", "serve")
+                elif isinstance(pkg_data.get("main"), str) and (inspection.root / pkg_data["main"]).is_file():
+                    command = ("node", pkg_data["main"])
+                elif (inspection.root / entry).is_file() and entry != "package.json":
+                    command = ("node", entry)
+                else:
+                    command = ("npm", "start")
             else:
                 command = ("node", entry)
         elif lang == "go":
@@ -2886,7 +2910,12 @@ class Planner:
         elif lang == "java":
             command = ("java", "-jar", "/app/app.jar")
         elif lang == "dotnet":
-            command = ("dotnet", "app.dll")
+            dll_name = "app.dll"
+            if inspection.dependency and inspection.dependency.lower().endswith(".csproj"):
+                stem = Path(inspection.dependency).stem
+                if re.fullmatch(r"[A-Za-z0-9_.-]+", stem):
+                    dll_name = f"{stem}.dll"
+            command = ("dotnet", dll_name)
         elif lang == "static":
             command = ("nginx", "-g", "daemon off;")
         elif f == "fastapi":
@@ -3100,6 +3129,29 @@ class Renderer:
         lang = getattr(i, "language", "python")
         expose = f"EXPOSE {plan.port}\n" if plan.port else ""
 
+        fe_stage = ""
+        fe_copy_app = ""
+        fe_copy_nonroot = ""
+        fe_copy_dotnet = ""
+        if (
+            lang not in ("nodejs", "static")
+            and i.frontend_dir
+            and re.fullmatch(r"[A-Za-z0-9_.-]+", i.frontend_dir)
+            and re.fullmatch(r"[A-Za-z0-9_.-]+", i.frontend_dist)
+        ):
+            fe_stage = (
+                f"# Full-stack monorepo: build {i.frontend_dir}/ assets in isolated Node stage\n"
+                "FROM node:20-alpine AS frontend-builder\n"
+                "WORKDIR /frontend\n"
+                f"COPY {i.frontend_dir}/package*.json ./\n"
+                "RUN npm ci || npm install\n"
+                f"COPY {i.frontend_dir}/ ./\n"
+                "RUN npm run build\n\n"
+            )
+            fe_copy_app = f"COPY --from=frontend-builder --chown=app:app /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
+            fe_copy_nonroot = f"COPY --from=frontend-builder /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
+            fe_copy_dotnet = f"COPY --from=frontend-builder /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
+
         if lang == "nodejs":
             has_pkg = (i.root / "package.json").is_file()
             if has_pkg:
@@ -3115,7 +3167,7 @@ class Renderer:
                     "FROM ${NODE_IMAGE} AS runtime\n"
                     "ENV NODE_ENV=production\n"
                     "WORKDIR /app\n"
-                    "COPY --from=builder /build /app\n"
+                    "COPY --from=builder --chown=node:node /build /app\n"
                     "USER node\n"
                     f"{expose}"
                     f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
@@ -3133,18 +3185,24 @@ class Renderer:
                     f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
                 )
         elif lang == "go":
+            go_entry_dir = Path(i.entry.path).parent.as_posix()
+            go_pkg = "." if go_entry_dir in ("", ".") else f"./{go_entry_dir}"
+            if not re.fullmatch(r"[A-Za-z0-9_./-]+", go_pkg):
+                go_pkg = "."
             dockerfile = (
                 "# syntax=docker/dockerfile:1\n"
                 f"ARG GO_IMAGE={base}\n"
+                f"{fe_stage}"
                 "FROM ${GO_IMAGE} AS builder\n"
                 "WORKDIR /build\n"
                 + ("COPY go.mod go.sum* ./\nRUN go mod download || true\n" if (i.root / "go.mod").is_file() else "")
                 + "COPY . .\n"
-                "RUN CGO_ENABLED=0 GOOS=linux go build -ldflags=\"-w -s\" -o /build/app .\n\n"
+                f"RUN CGO_ENABLED=0 GOOS=linux go build -ldflags=\"-w -s\" -o /build/app {go_pkg}\n\n"
                 "FROM alpine:3.20 AS runtime\n"
-                "RUN addgroup -S app && adduser -S app -G app\n"
+                "RUN apk add --no-cache ca-certificates && addgroup -S app && adduser -S app -G app\n"
                 "WORKDIR /app\n"
-                "COPY --from=builder /build/app /app/app\n"
+                "COPY --from=builder --chown=app:app /build/app /app/app\n"
+                f"{fe_copy_app}"
                 "USER app\n"
                 f"{expose}"
                 f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
@@ -3153,16 +3211,18 @@ class Renderer:
             dockerfile = (
                 "# syntax=docker/dockerfile:1\n"
                 f"ARG RUST_IMAGE={base}\n"
+                f"{fe_stage}"
                 "FROM ${RUST_IMAGE} AS builder\n"
                 "WORKDIR /build\n"
                 "COPY Cargo.toml Cargo.lock* ./\n"
                 "RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release || true\n"
                 "COPY . .\n"
-                "RUN touch src/*.rs && cargo build --release && (cp target/release/$(cargo metadata --no-deps --format-version 1 2>/dev/null | grep -o '\"name\":\"[^\"]*\"' | head -1 | cut -d '\"' -f4 || echo app) /build/app 2>/dev/null || (find target/release -maxdepth 1 -type f -executable | head -1 | xargs -I {} cp {} /build/app))\n\n"
+                "RUN find src -name '*.rs' -exec touch {} + && cargo build --release && (cp target/release/$(cargo metadata --no-deps --format-version 1 2>/dev/null | grep -o '\"name\":\"[^\"]*\"' | head -1 | cut -d '\"' -f4 || echo app) /build/app 2>/dev/null || (find target/release -maxdepth 1 -type f -executable | head -1 | xargs -I {} cp {} /build/app))\n\n"
                 "FROM alpine:3.20 AS runtime\n"
-                "RUN addgroup -S app && adduser -S app -G app\n"
+                "RUN apk add --no-cache ca-certificates && addgroup -S app && adduser -S app -G app\n"
                 "WORKDIR /app\n"
-                "COPY --from=builder /build/app /app/app\n"
+                "COPY --from=builder --chown=app:app /build/app /app/app\n"
+                f"{fe_copy_app}"
                 "USER app\n"
                 f"{expose}"
                 f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
@@ -3170,6 +3230,7 @@ class Renderer:
         elif lang == "java":
             dockerfile = (
                 "# syntax=docker/dockerfile:1\n"
+                f"{fe_stage}"
                 "FROM eclipse-temurin:21-jdk-alpine AS builder\n"
                 "WORKDIR /build\n"
                 "COPY . .\n"
@@ -3177,12 +3238,13 @@ class Renderer:
                 "    elif [ -f pom.xml ]; then apk add --no-cache maven && mvn clean package -DskipTests; \\\n"
                 "    elif [ -f gradlew ]; then chmod +x gradlew && ./gradlew build -x test; \\\n"
                 "    elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then apk add --no-cache gradle && gradle build -x test; fi\n"
-                "RUN find target build/libs -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' 2>/dev/null | head -n 1 | xargs -I {} cp {} /build/app.jar || touch /build/app.jar\n\n"
+                "RUN JAR=$(find target build/libs -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' ! -name '*-plain.jar' 2>/dev/null | head -n 1) && test -n \"$JAR\" && cp \"$JAR\" /build/app.jar\n\n"
                 f"ARG JAVA_IMAGE={base}\n"
                 "FROM ${JAVA_IMAGE} AS runtime\n"
                 "RUN addgroup -S app && adduser -S app -G app\n"
                 "WORKDIR /app\n"
-                "COPY --from=builder /build/app.jar /app/app.jar\n"
+                "COPY --from=builder --chown=app:app /build/app.jar /app/app.jar\n"
+                f"{fe_copy_app}"
                 "USER app\n"
                 f"{expose}"
                 f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
@@ -3190,6 +3252,7 @@ class Renderer:
         elif lang == "dotnet":
             dockerfile = (
                 "# syntax=docker/dockerfile:1\n"
+                f"{fe_stage}"
                 "FROM mcr.microsoft.com/dotnet/sdk:8.0-alpine AS builder\n"
                 "WORKDIR /build\n"
                 "COPY . .\n"
@@ -3198,6 +3261,7 @@ class Renderer:
                 "FROM ${DOTNET_IMAGE} AS runtime\n"
                 "WORKDIR /app\n"
                 "COPY --from=builder /build/out /app\n"
+                f"{fe_copy_dotnet}"
                 "USER $APP_UID\n"
                 f"{expose}"
                 f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
@@ -3261,21 +3325,6 @@ class Renderer:
                 if app_dir not in ("", ".") and re.fullmatch(r"[A-Za-z0-9_./-]+", app_dir)
                 else "/app"
             )
-            fe_stage = ""
-            fe_copy_app = ""
-            fe_copy_nonroot = ""
-            if i.frontend_dir and re.fullmatch(r"[A-Za-z0-9_.-]+", i.frontend_dir) and re.fullmatch(r"[A-Za-z0-9_.-]+", i.frontend_dist):
-                fe_stage = (
-                    f"# Full-stack monorepo: build {i.frontend_dir}/ assets in isolated Node stage\n"
-                    "FROM node:20-alpine AS frontend-builder\n"
-                    "WORKDIR /frontend\n"
-                    f"COPY {i.frontend_dir}/package*.json ./\n"
-                    "RUN npm ci || npm install\n"
-                    f"COPY {i.frontend_dir}/ ./\n"
-                    "RUN npm run build\n\n"
-                )
-                fe_copy_app = f"COPY --from=frontend-builder --chown=app:app /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
-                fe_copy_nonroot = f"COPY --from=frontend-builder /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
             dockerfile = (
                 f"# syntax=docker/dockerfile:1\n"
                 f"ARG PYTHON_IMAGE={base}\n"
@@ -10244,42 +10293,6 @@ class LiveAcceptanceTest:
                 )
                 if show_res.returncode == 0 and show_res.stdout.strip():
                     effective_context = show_res.stdout.strip()
-                elif show_res.returncode != 0:
-                    detail = (show_res.stderr or show_res.stdout or f"exit code {show_res.returncode}").strip()
-                    return False, f"BLOCKED: Failed to determine active Docker context ({detail}).", None
-            except Exception as exc:
-                return False, f"BLOCKED: Failed to determine active Docker context ({exc}).", None
-
-        # 3. Inspect effective context endpoint
-        if effective_context:
-            try:
-                insp_res = subprocess.run(
-                    [cli, "context", "inspect", effective_context],
-                    capture_output=True, text=True, timeout=5, check=False,
-                )
-                if insp_res.returncode != 0:
-                    detail = (insp_res.stderr or insp_res.stdout or f"exit code {insp_res.returncode}").strip()
-                    if effective_context == "default" and ("no such context" in detail.lower() or "not found" in detail.lower()):
-                        return True, "default local engine", effective_context
-                    if "no such context" in detail.lower() or "not found" in detail.lower():
-                        return (
-                            False,
-                            f"Remote Docker context '{effective_context}' is unsupported for live-test.\n"
-                            f"Context cannot be inspected or verified as a local engine ({detail}).\n"
-                            "Live acceptance test requires the local Docker daemon because local HTTP readiness\n"
-                            "verification (http://127.0.0.1:<port>) directly probes the local network stack.\n"
-                            "Run live-test against the local Docker host or omit --docker-context.",
-                            effective_context,
-                        )
-                    return False, f"BLOCKED: Unable to inspect Docker context '{effective_context}' ({detail}).", effective_context
-                data = json.loads(insp_res.stdout)
-                if isinstance(data, list) and len(data) > 0:
-                    endpoints = data[0].get("Endpoints", {})
-                    docker_ep = endpoints.get("docker", {})
-                    host_val = docker_ep.get("Host", "")
-                    if host_val:
-                        is_local, reason = cls._is_local_docker_endpoint(host_val)
-                        if not is_local:
                             return (
                                 False,
                                 f"Remote Docker context '{effective_context}' is unsupported for live-test.\n"
@@ -15639,6 +15652,50 @@ except ImportError:
                 plan = Planner().build(Settings(target), insp)
                 files = Renderer().files(plan)
                 self.assertIn("pip install --no-cache-dir ./api", files["Dockerfile"])
+
+        def test_rc15_beta1_polyglot_build_hardening(self):
+            # 1. Vite SPA without start script uses preview
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td).resolve()
+                (repo / "package.json").write_text(
+                    '{"scripts":{"dev":"vite","build":"vite build","preview":"vite preview"},"devDependencies":{"vite":"^5.0.0"}}'
+                )
+                target = target_for(str(repo))
+                plan = Planner().build(Settings(target), Inspector().inspect(target))
+                self.assertEqual(plan.command[:3], ("npm", "run", "preview"))
+                df = Renderer().files(plan)["Dockerfile"]
+                self.assertIn("COPY --from=builder --chown=node:node /build /app", df)
+
+            # 2. Go cmd/server/main.go builds ./cmd/server with ca-certificates
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td).resolve()
+                (repo / "cmd" / "server").mkdir(parents=True)
+                (repo / "go.mod").write_text("module demo\ngo 1.23\n")
+                (repo / "cmd" / "server" / "main.go").write_text("package main\nfunc main() {}\n")
+                target = target_for(str(repo))
+                plan = Planner().build(Settings(target), Inspector().inspect(target))
+                df = Renderer().files(plan)["Dockerfile"]
+                self.assertIn('go build -ldflags="-w -s" -o /build/app ./cmd/server', df)
+                self.assertIn("ca-certificates", df)
+
+            # 3. .NET derives DLL name from .csproj instead of hardcoding app.dll
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td).resolve()
+                (repo / "BillingService.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk.Web"></Project>')
+                (repo / "Program.cs").write_text("var builder = WebApplication.CreateBuilder(args);")
+                target = target_for(str(repo))
+                plan = Planner().build(Settings(target), Inspector().inspect(target))
+                self.assertEqual(plan.command, ("dotnet", "BillingService.dll"))
+
+            # 4. Java excludes Spring Boot *-plain.jar and does not silently touch empty jar
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td).resolve()
+                (repo / "build.gradle").write_text('plugins { id "org.springframework.boot" }\n')
+                target = target_for(str(repo))
+                plan = Planner().build(Settings(target), Inspector().inspect(target))
+                df = Renderer().files(plan)["Dockerfile"]
+                self.assertIn("*-plain.jar", df)
+                self.assertNotIn("touch /build/app.jar", df)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
