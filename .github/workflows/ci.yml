@@ -98,6 +98,18 @@ jobs:
         run: |
           python benchmark_harness.py --live-docker
 
+      - name: Verify Generated Helm Chart with helm lint --strict
+        run: |
+          mkdir -p /tmp/test_helm_web
+          printf 'fastapi\nuvicorn\n' > /tmp/test_helm_web/requirements.txt
+          printf 'from fastapi import FastAPI\napp = FastAPI()\n' > /tmp/test_helm_web/main.py
+          python auto_docker.py helm /tmp/test_helm_web --yes
+          if command -v helm >/dev/null 2>&1; then
+            helm lint --strict /tmp/test_helm_web/.opsforge/helm/*
+          else
+            echo "helm CLI not present on runner; skipping helm lint"
+          fi
+
   rust-verification:
     name: Rust Core Engine (cargo check & test)
     runs-on: ubuntu-latest
