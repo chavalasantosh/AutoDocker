@@ -4092,9 +4092,9 @@ auto_docker_*.py
             "{{- end }}\n\n"
             f'{{{{- define "{chart_name}.fullname" -}}}}\n'
             f'{{{{- $name := include "{chart_name}.name" . -}}}}\n'
-            "{{- if contains $name .Release.Name }}\n"
+            "{{- if contains $name .Release.Name -}}\n"
             "{{ .Release.Name | trunc 63 | trimSuffix \"-\" }}\n"
-            "{{- else }}\n"
+            "{{- else -}}\n"
             "{{ printf \"%s-%s\" .Release.Name $name | trunc 63 | trimSuffix \"-\" }}\n"
             "{{- end }}\n"
             "{{- end }}\n\n"

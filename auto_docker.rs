@@ -3442,9 +3442,9 @@ existingSecret: \"\"\n",
 {{{{- end }}}}\n\n\
 {{{{- define \"{0}.fullname\" -}}}}\n\
 {{{{- $name := include \"{0}.name\" . -}}}}\n\
-{{{{- if contains $name .Release.Name }}}}\n\
+{{{{- if contains $name .Release.Name -}}}}\n\
 {{{{ .Release.Name | trunc 63 | trimSuffix \"-\" }}}}\n\
-{{{{- else }}}}\n\
+{{{{- else -}}}}\n\
 {{{{ printf \"%s-%s\" .Release.Name $name | trunc 63 | trimSuffix \"-\" }}}}\n\
 {{{{- end }}}}\n\
 {{{{- end }}}}\n\n\
