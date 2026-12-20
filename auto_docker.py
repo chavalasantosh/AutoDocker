@@ -4036,6 +4036,30 @@ auto_docker_*.py
                 "  evaluation_interval: 15s\n\n"
                 "scrape_configs:\n" + "".join(scrape_configs)
             )
+        gpu_capable = plan.gpu or ("ollama" in plan.services) or any(
+            pkg in plan.inspection.entry.required_imports for pkg in ("torch", "tensorflow", "jax")
+        )
+        if gpu_capable:
+            gpu_services: dict[str, Any] = {}
+            gpu_res = {
+                "deploy": {
+                    "resources": {
+                        "reservations": {
+                            "devices": [
+                                {"driver": "nvidia", "count": 1, "capabilities": ["gpu"]}
+                            ]
+                        }
+                    }
+                }
+            }
+            if plan.gpu or any(pkg in plan.inspection.entry.required_imports for pkg in ("torch", "tensorflow", "jax")):
+                gpu_services["app"] = gpu_res
+            if "ollama" in plan.services:
+                gpu_services["ollama"] = gpu_res
+            data["compose.gpu.yaml"] = (
+                f"# Auto Docker {VERSION} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\n"
+                + yaml_dump({"services": gpu_services})
+            )
         hashes = {name: hashlib.sha256(content.encode()).hexdigest() for name, content in sorted(data.items())}
         data["manifest.json"] = json.dumps({"generator": "Auto Docker", "schema": 1,
                                                "version": VERSION, "files": hashes,
@@ -4051,7 +4075,10 @@ auto_docker_*.py
                         "service_images": dict(plan.service_images),
                         "replicas": plan.replicas,
                         "cpus": plan.cpus,
-                        "memory": plan.memory}},
+                        "memory": plan.memory,
+                        "gpu_capable": gpu_capable,
+                        "requires_gpu": bool(plan.gpu),
+                        "generated_arch": platform.machine().lower()}},
                                            indent=2, sort_keys=True) + "\n"
         return data
 
@@ -5068,6 +5095,8 @@ class OutputManager:
             known = known | {"Dockerfile.frontend"}
         if "nginx.conf" in expected_files:
             known = known | {"nginx.conf"}
+        if "compose.gpu.yaml" in expected_files:
+            known = known | {"compose.gpu.yaml"}
         errors: list[str] = []
         runtime = manifest.get('runtime')
         valid_services = ('app', 'frontend', *SERVICE_ORDER)
@@ -6677,6 +6706,134 @@ class OfflineDeploymentAudit:
         for line in lines:
             print('  ' + line)
         return ok
+
+
+class TargetAdmission:
+    """Target-host admission gate for portable .opsforge bundles.
+
+    Separates source-derived generation (Machine A) from target-host reality (Machine B):
+    verifies architecture, GPU runtime availability, and live host ports, emitting a
+    non-destructive compose.local.yaml port overlay when needed without mutating compose.yaml.
+    """
+
+    @classmethod
+    def evaluate(cls, root: Path, write_overlay: bool = False) -> dict[str, Any]:
+        folder = root / OUTPUT
+        manifest_path = folder / "manifest.json"
+        if not manifest_path.is_file():
+            raise OpsError("Missing .opsforge/manifest.json. Run 'generate' first.")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        runtime = manifest.get("runtime") or {}
+
+        host_arch = platform.machine().lower()
+        generated_arch = str(runtime.get("generated_arch") or "unknown").lower()
+        acc = AcceleratorPolicy.probe(bypass_cache=True)
+        requires_gpu = bool(runtime.get("requires_gpu"))
+        gpu_capable = bool(runtime.get("gpu_capable")) and (folder / "compose.gpu.yaml").is_file()
+
+        blockers: list[str] = []
+        warnings: list[str] = []
+        if generated_arch != "unknown" and host_arch != generated_arch:
+            warnings.append(
+                f"Prepared on '{generated_arch}', admitting on '{host_arch}'; verify multi-arch base images or build with buildx."
+            )
+
+        use_gpu_overlay = False
+        if requires_gpu and not acc.gpu_usable_in_docker:
+            blockers.append(
+                f"Bundle requires NVIDIA GPU runtime, but target host reports: {acc.details}"
+            )
+        elif gpu_capable and acc.gpu_usable_in_docker:
+            use_gpu_overlay = True
+        elif gpu_capable and not acc.gpu_usable_in_docker:
+            warnings.append("GPU overlay available (.opsforge/compose.gpu.yaml) but target host has no Docker GPU runtime; running CPU baseline.")
+
+        port_mappings = runtime.get("port_mappings") or []
+        used_ports: set[int] = set()
+        port_overrides: dict[str, dict[str, int]] = {}
+        for item in port_mappings:
+            svc = str(item.get("service", "app"))
+            pref = int(item.get("host", 8000))
+            cont = int(item.get("container", pref))
+            ok, _ = PortAudit.check(PublishedPort(svc, pref, cont))
+            if ok and pref not in used_ports:
+                used_ports.add(pref)
+                continue
+            cand = pref + 1
+            while cand <= 65535:
+                cand_ok, _ = PortAudit.check(PublishedPort(svc, cand, cont))
+                if cand_ok and cand not in used_ports:
+                    used_ports.add(cand)
+                    port_overrides[svc] = {"host": cand, "container": cont, "original_host": pref}
+                    break
+                cand += 1
+            else:
+                blockers.append(f"No free host port available on target for {svc} (preferred {pref}).")
+
+        local_overlay_yaml = ""
+        local_overlay_written = False
+        if port_overrides:
+            overlay_services = {
+                svc: {"ports": [f"127.0.0.1:{info['host']}:{info['container']}"]}
+                for svc, info in port_overrides.items()
+            }
+            local_overlay_yaml = (
+                "# Auto Docker target-host port override (generated by admit; compose.yaml untouched)\n"
+                + yaml_dump({"services": overlay_services})
+            )
+            if write_overlay:
+                (folder / "compose.local.yaml").write_text(local_overlay_yaml, encoding="utf-8")
+                local_overlay_written = True
+
+        compose_files = ["-f", ".opsforge/compose.yaml"]
+        if use_gpu_overlay:
+            compose_files.extend(["-f", ".opsforge/compose.gpu.yaml"])
+        if port_overrides:
+            compose_files.extend(["-f", ".opsforge/compose.local.yaml"])
+        launch_command = "docker compose " + " ".join(compose_files) + " up -d"
+
+        if blockers:
+            verdict = "BLOCKED"
+        elif use_gpu_overlay or port_overrides:
+            verdict = "ADMITTED_WITH_OVERLAY"
+        else:
+            verdict = "ADMITTED"
+
+        return {
+            "verdict": verdict,
+            "target_arch": host_arch,
+            "generated_arch": generated_arch,
+            "gpu_usable": acc.gpu_usable_in_docker,
+            "gpu_overlay_enabled": use_gpu_overlay,
+            "port_overrides": port_overrides,
+            "local_overlay_yaml": local_overlay_yaml,
+            "local_overlay_written": local_overlay_written,
+            "blockers": blockers,
+            "warnings": warnings,
+            "launch_command": launch_command,
+        }
+
+    @classmethod
+    def print_report(cls, root: Path, write_overlay: bool = False, as_json: bool = False) -> bool:
+        report = cls.evaluate(root, write_overlay=write_overlay)
+        if as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            print("\nAuto Docker — Target-Host Admission Gate")
+            print(f"  Verdict         : {report['verdict']}")
+            print(f"  Target Arch     : {report['target_arch']} (prepared on: {report['generated_arch']})")
+            print(f"  GPU Runtime     : {'READY' if report['gpu_usable'] else 'CPU-only'} (overlay: {report['gpu_overlay_enabled']})")
+            if report["port_overrides"]:
+                for svc, info in report["port_overrides"].items():
+                    print(f"  Port Remap      : {svc} {info['original_host']} -> {info['host']}")
+                if not report["local_overlay_written"]:
+                    print("  Overlay Note    : Pass --yes to write .opsforge/compose.local.yaml")
+            for w in report["warnings"]:
+                print(f"  WARN            : {w}")
+            for b in report["blockers"]:
+                print(f"  BLOCKER         : {b}")
+            print(f"  Launch Command  : {report['launch_command']}")
+        return report["verdict"] != "BLOCKED"
 
 
 class RecentProjectsStore:
@@ -12433,7 +12590,7 @@ def self_test() -> bool:
             self.assertEqual(len(manager.runtime_ports()), 2)
             _, changed, same = manager.state(self.config(Mode.GENAI)[1])
             self.assertFalse(changed)
-            self.assertEqual(len(same), 5)
+            self.assertEqual(len(same), 6)
 
 
         def test_web_apps_have_tcp_healthcheck(self):
@@ -12664,7 +12821,7 @@ def self_test() -> bool:
         def test_doctor_and_generation_preserve_legacy_single_file_layout(self):
             _, files = self.config(Mode.GENAI)
             self.assertEqual(set(files), {'Dockerfile', 'Dockerfile.dockerignore',
-                                         'compose.yaml', 'INSTRUCTIONS.txt', 'manifest.json'})
+                                         'compose.yaml', 'compose.gpu.yaml', 'INSTRUCTIONS.txt', 'manifest.json'})
             self.assertIn('schema', files['manifest.json'])
             OutputManager(self.root).write(files)
             self.assertTrue(OutputManager(self.root).validate()[0])
@@ -16690,6 +16847,34 @@ except ImportError:
                 self.assertIn("aquasecurity/trivy-action", ci)
                 self.assertIn("${{ github.sha }}", ci)
 
+        def test_portable_overlay_and_target_admission(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "requirements.txt").write_text("fastapi==0.115.0\nuvicorn==0.30.0\ntorch==2.5.0\n", encoding="utf-8")
+                (root / "app.py").write_text("from fastapi import FastAPI\nimport torch\napp = FastAPI()\n", encoding="utf-8")
+                t = target_for(str(root))
+                plan = Planner().build(Settings(t), Inspector().inspect(t))
+                files = Renderer().files(plan)
+                self.assertIn("compose.gpu.yaml", files)
+                self.assertIn('driver: "nvidia"', files["compose.gpu.yaml"])
+                OutputManager(root).write(files)
+
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.bind(("127.0.0.1", 8000))
+                sock.listen(1)
+                try:
+                    AcceleratorPolicy.set_mock(AcceleratorStatus(True, True, True, 1, "Mock GPU", "NVIDIA ready"))
+                    report = TargetAdmission.evaluate(root, write_overlay=True)
+                    self.assertEqual(report["verdict"], "ADMITTED_WITH_OVERLAY")
+                    self.assertTrue(report["gpu_overlay_enabled"])
+                    self.assertIn("app", report["port_overrides"])
+                    self.assertTrue((root / OUTPUT / "compose.local.yaml").is_file())
+                    self.assertIn("compose.gpu.yaml", report["launch_command"])
+                    self.assertIn("compose.local.yaml", report["launch_command"])
+                finally:
+                    AcceleratorPolicy.set_mock(None)
+                    sock.close()
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
     if not outcome.wasSuccessful():
@@ -16733,7 +16918,7 @@ def main(argv: list[str] | None = None) -> int:
         "check", "ports", "verify", "diagnose", "audit", "dryrun", "build", "up", "run",
         "job", "down", "ps", "logs", "recover", "unlock", "lock", "contexts", "self-test",
         "integration-test", "ai-integration-test", "live-test", "smoke", "cleaner", "clean",
-        "k8s", "helm", "ci"
+        "k8s", "helm", "ci", "admit"
     }
 
     if argv and not argv[0].startswith("-") and argv[0] not in KNOWN_ACTIONS:
@@ -16741,7 +16926,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description="Auto Docker: generate Docker infrastructure from one Python script")
     parser.add_argument("action", nargs="?", default="smart", choices=(
-        "smart", "console", "guide", "onboard", "wizard", "quick", "autopilot", "doctor", "existing", "native", "readiness", "preflight", "inspect", "preview", "generate", "check", "ports", "verify", "diagnose", "audit", "dryrun", "build", "up", "run", "job", "down", "ps", "logs", "recover", "unlock", "lock", "contexts", "self-test", "integration-test", "ai-integration-test", "live-test", "smoke", "cleaner", "clean", "k8s", "helm", "ci"))
+        "smart", "console", "guide", "onboard", "wizard", "quick", "autopilot", "doctor", "existing", "native", "readiness", "preflight", "inspect", "preview", "generate", "check", "ports", "verify", "diagnose", "audit", "dryrun", "build", "up", "run", "job", "down", "ps", "logs", "recover", "unlock", "lock", "contexts", "self-test", "integration-test", "ai-integration-test", "live-test", "smoke", "cleaner", "clean", "k8s", "helm", "ci", "admit"))
     parser.add_argument("path", nargs="?", help="Project folder or exact Python .py file")
     parser.add_argument("--native-action", choices=('inspect','plan','check','ready','build','up','down','ps','logs','verify'), default='inspect',
                         help='Existing Compose project action for native mode')
@@ -17078,6 +17263,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.action == 'audit':
             return 0 if OfflineDeploymentAudit.print_report(settings.target.root) else 1
+        if args.action == 'admit':
+            return 0 if TargetAdmission.print_report(settings.target.root, write_overlay=args.yes, as_json=args.json) else 1
         if args.action == 'smoke':
             if settings.docker_context:
                 raise OpsError('Remote context localhost belongs to the Docker host, not this terminal; smoke here is unsafe/inaccurate.')

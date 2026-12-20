@@ -75,6 +75,29 @@ impl JsonLogFormatter {
         out
     }
 
+    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
+        let app_needs_gpu = plan.gpu
+            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
+        let ollama_present = plan.services.iter().any(|s| s == "ollama");
+        if !app_needs_gpu && !ollama_present {
+            return None;
+        }
+        let mut out = format!(
+            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
+            VERSION
+        );
+        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
+        if app_needs_gpu {
+            out.push_str("  app:\n");
+            out.push_str(gpu_block);
+        }
+        if ollama_present {
+            out.push_str("  ollama:\n");
+            out.push_str(gpu_block);
+        }
+        Some(out)
+    }
+
     pub fn format_record(severity: &str, component: &str, event: &str, details: Option<&str>) -> String {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let safe_sev = Self::escape_json_str(severity);
@@ -3205,6 +3228,29 @@ impl Renderer {
         out
     }
 
+    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
+        let app_needs_gpu = plan.gpu
+            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
+        let ollama_present = plan.services.iter().any(|s| s == "ollama");
+        if !app_needs_gpu && !ollama_present {
+            return None;
+        }
+        let mut out = format!(
+            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
+            VERSION
+        );
+        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
+        if app_needs_gpu {
+            out.push_str("  app:\n");
+            out.push_str(gpu_block);
+        }
+        if ollama_present {
+            out.push_str("  ollama:\n");
+            out.push_str(gpu_block);
+        }
+        Some(out)
+    }
+
     pub fn compose(plan: &Plan) -> String {
         let mut out = String::new();
         out.push_str(&format!("# Auto Docker v{} compose stack\n", VERSION));
@@ -3396,6 +3442,29 @@ impl Renderer {
         }
 
         out
+    }
+
+    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
+        let app_needs_gpu = plan.gpu
+            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
+        let ollama_present = plan.services.iter().any(|s| s == "ollama");
+        if !app_needs_gpu && !ollama_present {
+            return None;
+        }
+        let mut out = format!(
+            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
+            VERSION
+        );
+        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
+        if app_needs_gpu {
+            out.push_str("  app:\n");
+            out.push_str(gpu_block);
+        }
+        if ollama_present {
+            out.push_str("  ollama:\n");
+            out.push_str(gpu_block);
+        }
+        Some(out)
     }
 
     pub fn manifest(plan: &Plan) -> String {
@@ -4342,6 +4411,98 @@ impl ResourceCleaner {
 // 15. Port Audit & Host Port Verification
 // ============================================================================
 
+pub struct TargetAdmissionReport {
+    pub verdict: String,
+    pub target_arch: String,
+    pub gpu_usable: bool,
+    pub gpu_overlay_enabled: bool,
+    pub port_overrides: Vec<(String, u16, u16, u16)>, // (service, original_host, new_host, container)
+    pub local_overlay_yaml: String,
+    pub launch_command: String,
+    pub blockers: Vec<String>,
+}
+
+pub struct TargetAdmission;
+
+impl TargetAdmission {
+    pub fn evaluate(plan: &Plan, root: &Path, write_overlay: bool) -> TargetAdmissionReport {
+        let acc = AcceleratorPolicy::probe();
+        let gpu_overlay = Renderer::gpu_overlay(plan);
+        let mut blockers = Vec::new();
+        let mut use_gpu_overlay = false;
+        if plan.gpu && !acc.gpu_usable_in_docker {
+            blockers.push(format!("Bundle requires NVIDIA GPU runtime, but target host reports: {}", acc.details));
+        } else if gpu_overlay.is_some() && acc.gpu_usable_in_docker {
+            use_gpu_overlay = true;
+        }
+
+        let mut used: HashSet<u16> = HashSet::new();
+        let mut overrides: Vec<(String, u16, u16, u16)> = Vec::new();
+        for p in &plan.published_ports {
+            if PortAudit::is_port_available(p.host) && !used.contains(&p.host) {
+                used.insert(p.host);
+                continue;
+            }
+            let mut cand = p.host.saturating_add(1);
+            while cand < 65535 && (used.contains(&cand) || !PortAudit::is_port_available(cand)) {
+                cand += 1;
+            }
+            if cand < 65535 {
+                used.insert(cand);
+                overrides.push((p.service.clone(), p.host, cand, p.container));
+            } else {
+                blockers.push(format!("No free host port available on target for {}", p.service));
+            }
+        }
+
+        let mut local_overlay_yaml = String::new();
+        if !overrides.is_empty() {
+            local_overlay_yaml.push_str("# Auto Docker target-host port override (generated by admit; compose.yaml untouched)\nservices:\n");
+            for (svc, _, new_host, cont) in &overrides {
+                local_overlay_yaml.push_str(&format!("  {}:\n    ports:\n      - \"127.0.0.1:{}:{}\"\n", svc, new_host, cont));
+            }
+        }
+
+        let out_dir = root.join(".opsforge");
+        if write_overlay {
+            let _ = fs::create_dir_all(&out_dir);
+            if let Some(ref gpu_yaml) = gpu_overlay {
+                let _ = fs::write(out_dir.join("compose.gpu.yaml"), gpu_yaml);
+            }
+            if !local_overlay_yaml.is_empty() {
+                let _ = fs::write(out_dir.join("compose.local.yaml"), &local_overlay_yaml);
+            }
+        }
+
+        let mut files = vec!["-f .opsforge/compose.yaml".to_string()];
+        if use_gpu_overlay {
+            files.push("-f .opsforge/compose.gpu.yaml".to_string());
+        }
+        if !overrides.is_empty() {
+            files.push("-f .opsforge/compose.local.yaml".to_string());
+        }
+        let launch_command = format!("docker compose {} up -d", files.join(" "));
+        let verdict = if !blockers.is_empty() {
+            "BLOCKED".to_string()
+        } else if use_gpu_overlay || !overrides.is_empty() {
+            "ADMITTED_WITH_OVERLAY".to_string()
+        } else {
+            "ADMITTED".to_string()
+        };
+
+        TargetAdmissionReport {
+            verdict,
+            target_arch: env::consts::ARCH.to_string(),
+            gpu_usable: acc.gpu_usable_in_docker,
+            gpu_overlay_enabled: use_gpu_overlay,
+            port_overrides: overrides,
+            local_overlay_yaml,
+            launch_command,
+            blockers,
+        }
+    }
+}
+
 pub struct PortAudit;
 
 impl PortAudit {
@@ -5228,6 +5389,29 @@ impl SmartPresenter {
         out
     }
 
+    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
+        let app_needs_gpu = plan.gpu
+            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
+        let ollama_present = plan.services.iter().any(|s| s == "ollama");
+        if !app_needs_gpu && !ollama_present {
+            return None;
+        }
+        let mut out = format!(
+            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
+            VERSION
+        );
+        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
+        if app_needs_gpu {
+            out.push_str("  app:\n");
+            out.push_str(gpu_block);
+        }
+        if ollama_present {
+            out.push_str("  ollama:\n");
+            out.push_str(gpu_block);
+        }
+        Some(out)
+    }
+
     pub fn format_guide(step: usize) -> String {
         let mut out = String::new();
         out.push_str("--------------------------------------------------------------------------------\n");
@@ -5257,6 +5441,29 @@ impl SmartPresenter {
         out
     }
 
+    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
+        let app_needs_gpu = plan.gpu
+            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
+        let ollama_present = plan.services.iter().any(|s| s == "ollama");
+        if !app_needs_gpu && !ollama_present {
+            return None;
+        }
+        let mut out = format!(
+            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
+            VERSION
+        );
+        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
+        if app_needs_gpu {
+            out.push_str("  app:\n");
+            out.push_str(gpu_block);
+        }
+        if ollama_present {
+            out.push_str("  ollama:\n");
+            out.push_str(gpu_block);
+        }
+        Some(out)
+    }
+
     pub fn format_understand(profile: &SmartProjectProfile) -> String {
         let mut out = String::new();
         out.push_str("\nSMART Project Understanding:\n");
@@ -5284,6 +5491,29 @@ impl SmartPresenter {
         out
     }
 
+    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
+        let app_needs_gpu = plan.gpu
+            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
+        let ollama_present = plan.services.iter().any(|s| s == "ollama");
+        if !app_needs_gpu && !ollama_present {
+            return None;
+        }
+        let mut out = format!(
+            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
+            VERSION
+        );
+        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
+        if app_needs_gpu {
+            out.push_str("  app:\n");
+            out.push_str(gpu_block);
+        }
+        if ollama_present {
+            out.push_str("  ollama:\n");
+            out.push_str(gpu_block);
+        }
+        Some(out)
+    }
+
     pub fn format_review(profile: &SmartProjectProfile, plan: Option<&Plan>) -> String {
         let mut out = String::new();
         out.push_str("\nSMART Preflight Deployment Review:\n");
@@ -5297,6 +5527,29 @@ impl SmartPresenter {
         }
         out.push_str("--------------------------------------------------------------------------------\n");
         out
+    }
+
+    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
+        let app_needs_gpu = plan.gpu
+            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
+        let ollama_present = plan.services.iter().any(|s| s == "ollama");
+        if !app_needs_gpu && !ollama_present {
+            return None;
+        }
+        let mut out = format!(
+            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
+            VERSION
+        );
+        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
+        if app_needs_gpu {
+            out.push_str("  app:\n");
+            out.push_str(gpu_block);
+        }
+        if ollama_present {
+            out.push_str("  ollama:\n");
+            out.push_str(gpu_block);
+        }
+        Some(out)
     }
 }
 
@@ -5925,6 +6178,28 @@ pub fn run_cli(args: &[String]) -> Result<(), OpsError> {
             let _ = fs::create_dir_all(&out_dir);
             let _ = fs::write(out_dir.join(fname), &content);
             println!("Generated {}", out_dir.join(fname).display());
+            Ok(())
+        }
+        "admit" => {
+            let console = Console::new(Some(settings));
+            let s = console.settings.as_ref().unwrap();
+            let inspection = Inspector::inspect(&s.target, s.explicit_entry.as_deref())?;
+            let plan = Planner::build(s, inspection)?;
+            let report = TargetAdmission::evaluate(&plan, &s.target.root, s.yes);
+            println!("\nAuto Docker — Target-Host Admission Gate");
+            println!("  Verdict        : {}", report.verdict);
+            println!("  Target Arch    : {}", report.target_arch);
+            println!("  GPU Runtime    : {} (overlay: {})", if report.gpu_usable { "READY" } else { "CPU-only" }, report.gpu_overlay_enabled);
+            for (svc, orig, new_p, _) in &report.port_overrides {
+                println!("  Port Remap     : {} {} -> {}", svc, orig, new_p);
+            }
+            for b in &report.blockers {
+                println!("  BLOCKER        : {}", b);
+            }
+            println!("  Launch Command : {}", report.launch_command);
+            if report.verdict == "BLOCKED" {
+                return Err(OpsError::General("Target admission blocked".to_string()));
+            }
             Ok(())
         }
         _ => {
@@ -7495,6 +7770,29 @@ pub fn run_self_test() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_136_portable_gpu_overlay_and_target_admission() {
+        let dir = make_test_dir("t136_admit");
+        fs::write(dir.join("requirements.txt"), "fastapi==0.115.0\nuvicorn==0.30.0\ntorch==2.5.0\n").unwrap();
+        fs::write(dir.join("app.py"), "from fastapi import FastAPI\nimport torch\napp = FastAPI()\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        let gpu_yaml = Renderer::gpu_overlay(&plan).expect("expected compose.gpu.yaml for torch app");
+        assert!(gpu_yaml.contains("driver: nvidia"), "gpu_yaml:\n{}", gpu_yaml);
+
+        let occupied = TcpListener::bind(("127.0.0.1", 8000)).ok();
+        let report = TargetAdmission::evaluate(&plan, &dir, true);
+        assert_ne!(report.verdict, "BLOCKED");
+        assert!(dir.join(".opsforge").join("compose.gpu.yaml").is_file());
+        if occupied.is_some() {
+            assert!(!report.port_overrides.is_empty());
+            assert!(dir.join(".opsforge").join("compose.local.yaml").is_file());
+            assert!(report.launch_command.contains("compose.local.yaml"));
+        }
+        drop(occupied);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------------------
     // Execute all 118 regression tests
     // ------------------------------------------------------------------------
@@ -7648,6 +7946,7 @@ pub fn run_self_test() {
     run_test!(test_133_audit_hardening_json_escape_mlflow_and_ollama);
     run_test!(test_134_enterprise_prod_grade_artifacts);
     run_test!(test_135_dynamic_port_allocation_avoids_conflicts);
+    run_test!(test_136_portable_gpu_overlay_and_target_admission);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);
