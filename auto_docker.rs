@@ -2316,7 +2316,7 @@ impl OfflineDeploymentAudit {
         if !df.is_file() {
             problems.push("Generated Dockerfile missing".to_string());
         } else if let Ok(s) = fs::read_to_string(&df) {
-            if !s.contains("USER app") && !s.contains("USER nonroot") && !s.contains("USER node") && !s.contains("USER bun") && !s.contains("USER $APP_UID") && !s.contains("nginx") {
+            if !s.contains("USER 10001:10001") && !s.contains("USER 10001") && !s.contains("USER app") && !s.contains("USER nonroot") && !s.contains("USER node") && !s.contains("USER bun") && !s.contains("USER $APP_UID") && !s.contains("nginx") {
                 problems.push("Dockerfile lacks unprivileged USER instruction".to_string());
             }
             if !s.contains("CMD [") {
@@ -2867,17 +2867,17 @@ impl Renderer {
             };
             out.push_str(&format!("RUN CGO_ENABLED=0 GOOS=linux go build -ldflags=\"-w -s\" -o /build/app {}\n\n", go_pkg));
             out.push_str("FROM alpine:3.20 AS runtime\n");
-            out.push_str("RUN apk add --no-cache ca-certificates && addgroup -S app && adduser -S app -G app\n");
+            out.push_str("RUN apk add --no-cache ca-certificates && addgroup -S -g 10001 app && adduser -S -u 10001 -G app app\n");
             out.push_str("WORKDIR /app\n");
-            out.push_str("COPY --from=builder --chown=app:app /build/app /app/app\n");
+            out.push_str("COPY --from=builder --chown=10001:10001 /build/app /app/app\n");
             if let Some(ref fe_dir) = plan.inspection.frontend_dir {
                 let fe_dist = &plan.inspection.frontend_dist;
-                out.push_str(&format!("COPY --from=frontend-builder --chown=app:app /frontend/{} /app/{}/{}\n", fe_dist, fe_dir, fe_dist));
+                out.push_str(&format!("COPY --from=frontend-builder --chown=10001:10001 /frontend/{} /app/{}/{}\n", fe_dist, fe_dir, fe_dist));
             }
             if let Some(p) = plan.port {
                 out.push_str(&format!("EXPOSE {}\n", p));
             }
-            out.push_str("USER app\n\n");
+            out.push_str("USER 10001:10001\nSTOPSIGNAL SIGTERM\n\n");
             let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
             out.push_str(&format!("CMD [{}]\n", cmd_formatted.join(", ")));
             return out;
@@ -2904,17 +2904,17 @@ impl Renderer {
             out.push_str("COPY . .\n");
             out.push_str("RUN find src -name '*.rs' -exec touch {} + && cargo build --release && (cp target/release/app /build/app 2>/dev/null || (find target/release -maxdepth 1 -type f -executable | head -1 | xargs -I {} cp {} /build/app))\n\n");
             out.push_str("FROM alpine:3.20 AS runtime\n");
-            out.push_str("RUN apk add --no-cache ca-certificates && addgroup -S app && adduser -S app -G app\n");
+            out.push_str("RUN apk add --no-cache ca-certificates && addgroup -S -g 10001 app && adduser -S -u 10001 -G app app\n");
             out.push_str("WORKDIR /app\n");
-            out.push_str("COPY --from=builder --chown=app:app /build/app /app/app\n");
+            out.push_str("COPY --from=builder --chown=10001:10001 /build/app /app/app\n");
             if let Some(ref fe_dir) = plan.inspection.frontend_dir {
                 let fe_dist = &plan.inspection.frontend_dist;
-                out.push_str(&format!("COPY --from=frontend-builder --chown=app:app /frontend/{} /app/{}/{}\n", fe_dist, fe_dir, fe_dist));
+                out.push_str(&format!("COPY --from=frontend-builder --chown=10001:10001 /frontend/{} /app/{}/{}\n", fe_dist, fe_dir, fe_dist));
             }
             if let Some(p) = plan.port {
                 out.push_str(&format!("EXPOSE {}\n", p));
             }
-            out.push_str("USER app\n\n");
+            out.push_str("USER 10001:10001\nSTOPSIGNAL SIGTERM\n\n");
             let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
             out.push_str(&format!("CMD [{}]\n", cmd_formatted.join(", ")));
             return out;
@@ -2943,17 +2943,17 @@ impl Renderer {
             out.push_str("RUN JAR=$(find target build/libs -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' ! -name '*-plain.jar' 2>/dev/null | head -n 1) && test -n \"$JAR\" && cp \"$JAR\" /build/app.jar\n\n");
             out.push_str(&format!("ARG JAVA_IMAGE={}\n", plan.python_image));
             out.push_str("FROM ${JAVA_IMAGE} AS runtime\n");
-            out.push_str("RUN addgroup -S app && adduser -S app -G app\n");
+            out.push_str("RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app\n");
             out.push_str("WORKDIR /app\n");
-            out.push_str("COPY --from=builder --chown=app:app /build/app.jar /app/app.jar\n");
+            out.push_str("COPY --from=builder --chown=10001:10001 /build/app.jar /app/app.jar\n");
             if let Some(ref fe_dir) = plan.inspection.frontend_dir {
                 let fe_dist = &plan.inspection.frontend_dist;
-                out.push_str(&format!("COPY --from=frontend-builder --chown=app:app /frontend/{} /app/{}/{}\n", fe_dist, fe_dir, fe_dist));
+                out.push_str(&format!("COPY --from=frontend-builder --chown=10001:10001 /frontend/{} /app/{}/{}\n", fe_dist, fe_dir, fe_dist));
             }
             if let Some(p) = plan.port {
                 out.push_str(&format!("EXPOSE {}\n", p));
             }
-            out.push_str("USER app\n\n");
+            out.push_str("USER 10001:10001\nSTOPSIGNAL SIGTERM\n\n");
             let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
             out.push_str(&format!("CMD [{}]\n", cmd_formatted.join(", ")));
             return out;
@@ -3037,7 +3037,6 @@ impl Renderer {
         }
 
         if let Some(ref dep_path) = plan.inspection.dependency {
-            out.push_str("COPY . /build\n");
             let rel_dep = dep_path
                 .strip_prefix(&plan.inspection.root)
                 .unwrap_or(dep_path)
@@ -3046,12 +3045,24 @@ impl Renderer {
             let dep_name = dep_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let dep_dir = dep_path.parent().unwrap_or(&plan.inspection.root);
             if dep_name.ends_with(".txt") {
+                let raw_req = fs::read_to_string(dep_path).unwrap_or_default();
+                let needs_full = raw_req.lines().any(|l| {
+                    let t = l.trim();
+                    t.starts_with("-r ") || t.starts_with("--requirement") || t.starts_with("-e ") || t.starts_with("--editable") || t == "." || t.starts_with("file:")
+                });
+                if needs_full {
+                    out.push_str("COPY . /build\n");
+                } else {
+                    out.push_str(&format!("COPY \"{0}\" \"/build/{0}\"\n", rel_dep.replace('"', "\\\"")));
+                }
                 out.push_str(&format!(
                     "RUN pip install --no-cache-dir --user -r \"{}\"\n\n",
                     rel_dep.replace('"', "\\\"")
                 ));
             } else if dep_name == "pyproject.toml" && dep_dir.join("uv.lock").is_file() {
                 let rel_dir = Path::new(&rel_dep).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+                let lock_prefix = if rel_dir.is_empty() || rel_dir == "." { String::new() } else { format!("{}/", rel_dir) };
+                out.push_str(&format!("COPY \"{0}pyproject.toml\" \"{0}uv.lock\" \"/build/{0}\"\n", lock_prefix));
                 let cd_prefix = if rel_dir.is_empty() || rel_dir == "." { String::new() } else { format!("cd \"{}\" && ", rel_dir) };
                 out.push_str(&format!(
                     "RUN pip install --no-cache-dir uv && {}uv export --frozen --no-dev --no-emit-project -o /tmp/req.txt && pip install --no-cache-dir --user -r /tmp/req.txt\n\n",
@@ -3062,12 +3073,19 @@ impl Renderer {
                     || fs::read_to_string(dep_path).map(|t| t.contains("[tool.poetry]")).unwrap_or(false))
             {
                 let rel_dir = Path::new(&rel_dep).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+                let lock_prefix = if rel_dir.is_empty() || rel_dir == "." { String::new() } else { format!("{}/", rel_dir) };
+                if dep_dir.join("poetry.lock").is_file() {
+                    out.push_str(&format!("COPY \"{0}pyproject.toml\" \"{0}poetry.lock\" \"/build/{0}\"\n", lock_prefix));
+                } else {
+                    out.push_str(&format!("COPY \"{0}pyproject.toml\" \"/build/{0}\"\n", lock_prefix));
+                }
                 let cd_prefix = if rel_dir.is_empty() || rel_dir == "." { String::new() } else { format!("cd \"{}\" && ", rel_dir) };
                 out.push_str(&format!(
                     "RUN pip install --no-cache-dir poetry poetry-plugin-export && {}poetry export --without-hashes --only main -f requirements.txt -o /tmp/req.txt && pip install --no-cache-dir --user -r /tmp/req.txt\n\n",
                     cd_prefix
                 ));
             } else {
+                out.push_str("COPY . /build\n");
                 let rel_dir = Path::new(&rel_dep)
                     .parent()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -3115,18 +3133,18 @@ impl Renderer {
         ));
 
         if plan.python_image.contains("alpine") {
-            out.push_str("RUN addgroup -S app && adduser -S app -G app && chown app:app /app\n\n");
+            out.push_str("RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app && chown 10001:10001 /app\n\n");
         } else if plan.python_image.contains("distroless") || plan.python_image.contains("chainguard") {
             out.push_str("# Pre-configured nonroot user in minimal runtime\n\n");
         } else {
-            out.push_str("RUN groupadd -r app && useradd -r -g app -d /home/app -m app\n\n");
+            out.push_str("RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid 10001 -d /home/app -m app && chown 10001:10001 /app\n\n");
         }
-        out.push_str("COPY --from=builder --chown=app:app /root/.local /home/app/.local\n");
-        out.push_str("COPY --chown=app:app . /app\n");
+        out.push_str("COPY --from=builder --chown=10001:10001 /root/.local /home/app/.local\n");
+        out.push_str("COPY --chown=10001:10001 . /app\n");
         if let Some(ref fe_dir) = plan.inspection.frontend_dir {
             let fe_dist = &plan.inspection.frontend_dist;
             out.push_str(&format!(
-                "COPY --from=frontend-builder --chown=app:app /frontend/{} /app/{}/{}\n",
+                "COPY --from=frontend-builder --chown=10001:10001 /frontend/{} /app/{}/{}\n",
                 fe_dist, fe_dir, fe_dist
             ));
         }
@@ -3140,10 +3158,12 @@ impl Renderer {
                 p, health_path
             ));
         }
+        out.push_str(&format!("LABEL org.opencontainers.image.title=\"{}\" org.opencontainers.image.managed-by=\"auto-docker\"\n", plan.inspection.project_name().replace('"', "")));
+        out.push_str("STOPSIGNAL SIGTERM\n");
         if plan.python_image.contains("distroless") || plan.python_image.contains("chainguard") {
             out.push_str("USER nonroot\n\n");
         } else {
-            out.push_str("USER app\n\n");
+            out.push_str("USER 10001:10001\n\n");
         }
 
         let cmd_formatted: Vec<String> = plan.command.iter().map(|s| format!("\"{}\"", s)).collect();
@@ -3159,6 +3179,13 @@ impl Renderer {
         out.push_str("    build:\n");
         out.push_str("      context: ..\n");
         out.push_str("      dockerfile: .opsforge/Dockerfile\n");
+        out.push_str("    init: true\n");
+        out.push_str("    security_opt:\n      - \"no-new-privileges:true\"\n");
+        out.push_str("    cap_drop:\n      - \"ALL\"\n");
+        if plan.inspection.language == ProjectLanguage::Static {
+            out.push_str("    cap_add:\n      - \"CHOWN\"\n      - \"NET_BIND_SERVICE\"\n      - \"SETGID\"\n      - \"SETUID\"\n");
+        }
+        out.push_str("    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n        max-file: \"3\"\n");
 
         if plan.execution_kind == ExecutionKind::Interactive {
             out.push_str("    stdin_open: true\n");
@@ -3254,6 +3281,7 @@ impl Renderer {
             out.push_str("  mlflow:\n");
             out.push_str("    image: ghcr.io/mlflow/mlflow:v3.7.0\n");
             out.push_str("    restart: unless-stopped\n");
+            out.push_str("    security_opt:\n      - \"no-new-privileges:true\"\n    cap_drop:\n      - \"ALL\"\n    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n        max-file: \"3\"\n");
             out.push_str("    command: [\"mlflow\", \"server\", \"--host\", \"0.0.0.0\", \"--port\", \"5000\", \"--backend-store-uri\", \"sqlite:////mlflow/mlflow.db\", \"--artifacts-destination\", \"/mlflow/artifacts\", \"--allowed-hosts\", \"localhost,127.0.0.1,mlflow,mlflow:5000,app,host.docker.internal\"]\n");
             out.push_str(&format!("    ports:\n      - \"127.0.0.1:{}:5000\"\n", mlflow_host_port));
             out.push_str("    volumes:\n      - mlflow-data:/mlflow\n");
@@ -3266,6 +3294,7 @@ impl Renderer {
             out.push_str("  ollama:\n");
             out.push_str("    image: ollama/ollama:0.6.2\n");
             out.push_str("    restart: unless-stopped\n");
+            out.push_str("    security_opt:\n      - \"no-new-privileges:true\"\n    cap_drop:\n      - \"ALL\"\n    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n        max-file: \"3\"\n");
             out.push_str("    ports:\n      - \"127.0.0.1:11434:11434\"\n");
             out.push_str("    volumes:\n      - ollama-data:/root/.ollama\n");
             if plan.gpu {
@@ -3280,6 +3309,7 @@ impl Renderer {
             out.push_str("  redis:\n");
             out.push_str("    image: redis:7.4-alpine\n");
             out.push_str("    restart: unless-stopped\n");
+            out.push_str("    security_opt:\n      - \"no-new-privileges:true\"\n    cap_drop:\n      - \"ALL\"\n    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n        max-file: \"3\"\n");
             out.push_str("    command: [\"redis-server\", \"--appendonly\", \"yes\"]\n");
             out.push_str("    volumes:\n      - redis-data:/data\n");
             out.push_str("    healthcheck:\n");
@@ -3291,6 +3321,7 @@ impl Renderer {
             out.push_str("  postgres:\n");
             out.push_str("    image: postgres:16-alpine\n");
             out.push_str("    restart: unless-stopped\n");
+            out.push_str("    security_opt:\n      - \"no-new-privileges:true\"\n    cap_drop:\n      - \"ALL\"\n    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n        max-file: \"3\"\n");
             out.push_str("    environment:\n");
             out.push_str("      - POSTGRES_DB=app\n");
             out.push_str("      - POSTGRES_USER=app\n");
@@ -3429,20 +3460,31 @@ impl Renderer {
                     "        - path: /\n",
                     "          pathType: Prefix\n",
                     "  tls: []\n\n",
+                    "serviceAccount:\n",
+                    "  create: true\n",
+                    "  automount: false\n",
+                    "  annotations: {{}}\n\n",
                     "resources:\n",
                     "  requests:\n",
                     "    cpu: \"100m\"\n",
                     "    memory: \"128Mi\"\n",
                     "  limits:\n",
-                    "    cpu: \"500m\"\n",
+                    "    cpu: \"1\"\n",
                     "    memory: \"512Mi\"\n\n",
                     "autoscaling:\n",
                     "  enabled: false\n",
                     "  minReplicas: {}\n",
                     "  maxReplicas: 5\n",
                     "  targetCPUUtilizationPercentage: 80\n\n",
+                    "podDisruptionBudget:\n",
+                    "  enabled: false\n",
+                    "  minAvailable: 1\n\n",
+                    "terminationGracePeriodSeconds: 30\n\n",
                     "podSecurityContext:\n",
                     "  runAsNonRoot: true\n",
+                    "  runAsUser: 10001\n",
+                    "  runAsGroup: 10001\n",
+                    "  fsGroup: 10001\n",
                     "  seccompProfile:\n",
                     "    type: RuntimeDefault\n\n",
                     "securityContext:\n",
@@ -3485,16 +3527,16 @@ app.kubernetes.io/managed-by: {{{{ .Release.Service }}}}\n\
         if is_web {
             let probe = if let Some(ref hp) = plan.health_path {
                 format!(
-                    "          livenessProbe:\n            httpGet:\n              path: {}\n              port: http\n            initialDelaySeconds: 15\n            periodSeconds: 15\n          readinessProbe:\n            httpGet:\n              path: {}\n              port: http\n            initialDelaySeconds: 10\n            periodSeconds: 10\n",
-                    hp, hp
+                    "          startupProbe:\n            httpGet:\n              path: {0}\n              port: http\n            failureThreshold: 30\n            periodSeconds: 5\n          livenessProbe:\n            httpGet:\n              path: {0}\n              port: http\n            periodSeconds: 15\n          readinessProbe:\n            httpGet:\n              path: {0}\n              port: http\n            periodSeconds: 10\n",
+                    hp
                 )
             } else {
-                "          livenessProbe:\n            tcpSocket:\n              port: http\n            initialDelaySeconds: 15\n            periodSeconds: 15\n          readinessProbe:\n            tcpSocket:\n              port: http\n            initialDelaySeconds: 10\n            periodSeconds: 10\n".to_string()
+                "          startupProbe:\n            tcpSocket:\n              port: http\n            failureThreshold: 30\n            periodSeconds: 5\n          livenessProbe:\n            tcpSocket:\n              port: http\n            periodSeconds: 15\n          readinessProbe:\n            tcpSocket:\n              port: http\n            periodSeconds: 10\n".to_string()
             };
             files.insert(
                 "templates/deployment.yaml".to_string(),
                 format!(
-                    "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {{{{ include \"{0}.fullname\" . }}}}\n  labels:\n    {{{{- include \"{0}.labels\" . | nindent 4 }}}}\nspec:\n  {{{{- if not .Values.autoscaling.enabled }}}}\n  replicas: {{{{ .Values.replicaCount }}}}\n  {{{{- end }}}}\n  selector:\n    matchLabels:\n      {{{{- include \"{0}.selectorLabels\" . | nindent 6 }}}}\n  template:\n    metadata:\n      labels:\n        {{{{- include \"{0}.selectorLabels\" . | nindent 8 }}}}\n    spec:\n      securityContext:\n        {{{{- toYaml .Values.podSecurityContext | nindent 8 }}}}\n      containers:\n        - name: {{{{ .Chart.Name }}}}\n          image: \"{{{{ .Values.image.repository }}}}:{{{{ .Values.image.tag }}}}\"\n          imagePullPolicy: {{{{ .Values.image.pullPolicy }}}}\n          securityContext:\n            {{{{- toYaml .Values.securityContext | nindent 12 }}}}\n          ports:\n            - name: http\n              containerPort: {{{{ .Values.service.targetPort }}}}\n              protocol: TCP\n{1}          resources:\n            {{{{- toYaml .Values.resources | nindent 12 }}}}\n",
+                    "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {{{{ include \"{0}.fullname\" . }}}}\n  labels:\n    {{{{- include \"{0}.labels\" . | nindent 4 }}}}\nspec:\n  {{{{- if not .Values.autoscaling.enabled }}}}\n  replicas: {{{{ .Values.replicaCount }}}}\n  {{{{- end }}}}\n  selector:\n    matchLabels:\n      {{{{- include \"{0}.selectorLabels\" . | nindent 6 }}}}\n  template:\n    metadata:\n      labels:\n        {{{{- include \"{0}.selectorLabels\" . | nindent 8 }}}}\n    spec:\n      {{{{- if .Values.serviceAccount.create }}}}\n      serviceAccountName: {{{{ include \"{0}.fullname\" . }}}}\n      {{{{- end }}}}\n      automountServiceAccountToken: {{{{ .Values.serviceAccount.automount }}}}\n      terminationGracePeriodSeconds: {{{{ .Values.terminationGracePeriodSeconds }}}}\n      securityContext:\n        {{{{- toYaml .Values.podSecurityContext | nindent 8 }}}}\n      containers:\n        - name: {{{{ .Chart.Name }}}}\n          image: \"{{{{ .Values.image.repository }}}}:{{{{ .Values.image.tag }}}}\"\n          imagePullPolicy: {{{{ .Values.image.pullPolicy }}}}\n          securityContext:\n            {{{{- toYaml .Values.securityContext | nindent 12 }}}}\n          ports:\n            - name: http\n              containerPort: {{{{ .Values.service.targetPort }}}}\n              protocol: TCP\n{1}          resources:\n            {{{{- toYaml .Values.resources | nindent 12 }}}}\n",
                     chart_name, probe
                 ),
             );
@@ -3516,6 +3558,20 @@ app.kubernetes.io/managed-by: {{{{ .Release.Service }}}}\n\
                 "templates/hpa.yaml".to_string(),
                 format!(
                     "{{{{- if .Values.autoscaling.enabled -}}}}\napiVersion: autoscaling/v2\nkind: HorizontalPodAutoscaler\nmetadata:\n  name: {{{{ include \"{0}.fullname\" . }}}}\n  labels:\n    {{{{- include \"{0}.labels\" . | nindent 4 }}}}\nspec:\n  scaleTargetRef:\n    apiVersion: apps/v1\n    kind: Deployment\n    name: {{{{ include \"{0}.fullname\" . }}}}\n  minReplicas: {{{{ .Values.autoscaling.minReplicas }}}}\n  maxReplicas: {{{{ .Values.autoscaling.maxReplicas }}}}\n  metrics:\n    - type: Resource\n      resource:\n        name: cpu\n        target:\n          type: Utilization\n          averageUtilization: {{{{ .Values.autoscaling.targetCPUUtilizationPercentage }}}}\n{{{{- end }}}}\n",
+                    chart_name
+                ),
+            );
+            files.insert(
+                "templates/serviceaccount.yaml".to_string(),
+                format!(
+                    "{{{{- if .Values.serviceAccount.create -}}}}\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: {{{{ include \"{0}.fullname\" . }}}}\n  labels:\n    {{{{- include \"{0}.labels\" . | nindent 4 }}}}\nautomountServiceAccountToken: {{{{ .Values.serviceAccount.automount }}}}\n{{{{- end }}}}\n",
+                    chart_name
+                ),
+            );
+            files.insert(
+                "templates/pdb.yaml".to_string(),
+                format!(
+                    "{{{{- if .Values.podDisruptionBudget.enabled -}}}}\napiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: {{{{ include \"{0}.fullname\" . }}}}\n  labels:\n    {{{{- include \"{0}.labels\" . | nindent 4 }}}}\nspec:\n  minAvailable: {{{{ .Values.podDisruptionBudget.minAvailable }}}}\n  selector:\n    matchLabels:\n      {{{{- include \"{0}.selectorLabels\" . | nindent 6 }}}}\n{{{{- end }}}}\n",
                     chart_name
                 ),
             );
@@ -3554,27 +3610,46 @@ app.kubernetes.io/managed-by: {{{{ .Release.Service }}}}\n\
 
         if plan.execution_kind == ExecutionKind::Batch {
             return format!(
-"apiVersion: batch/v1
+"apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {slug}
+  labels:
+    app.kubernetes.io/name: {slug}
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
 kind: Job
 metadata:
   name: {slug}-job
   labels:
-    app: {slug}
+    app.kubernetes.io/name: {slug}
 spec:
   backoffLimit: 3
   template:
     metadata:
       labels:
-        app: {slug}
+        app.kubernetes.io/name: {slug}
     spec:
+      serviceAccountName: {slug}
+      automountServiceAccountToken: false
       restartPolicy: Never
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: {slug}
-          image: {slug}:latest
+          image: ghcr.io/your-org/{slug}:0.1.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
           command: {cmd_str}
           env:
             - name: PYTHONUNBUFFERED
@@ -3591,30 +3666,53 @@ spec:
         }
 
         format!(
-"apiVersion: apps/v1
+"apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {slug}
+  labels:
+    app.kubernetes.io/name: {slug}
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {slug}
   labels:
-    app: {slug}
+    app.kubernetes.io/name: {slug}
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: {slug}
+      app.kubernetes.io/name: {slug}
   template:
     metadata:
+      annotations:
+        prometheus.io/scrape: \"true\"
+        prometheus.io/path: \"/metrics\"
+        prometheus.io/port: \"{port}\"
       labels:
-        app: {slug}
+        app.kubernetes.io/name: {slug}
     spec:
+      serviceAccountName: {slug}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: {slug}
-          image: {slug}:latest
+          image: ghcr.io/your-org/{slug}:0.1.0
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
           command: {cmd_str}
           env:
             - name: PYTHONUNBUFFERED
@@ -3622,6 +3720,7 @@ spec:
           ports:
             - containerPort: {port}
               name: http
+              protocol: TCP
           resources:
             requests:
               cpu: 100m
@@ -3629,32 +3728,37 @@ spec:
             limits:
               cpu: \"1\"
               memory: \"512Mi\"
+          startupProbe:
+            httpGet:
+              path: {health}
+              port: http
+            failureThreshold: 30
+            periodSeconds: 5
           livenessProbe:
             httpGet:
               path: {health}
-              port: {port}
-            initialDelaySeconds: 15
-            periodSeconds: 20
+              port: http
+            periodSeconds: 15
           readinessProbe:
             httpGet:
               path: {health}
-              port: {port}
-            initialDelaySeconds: 5
+              port: http
             periodSeconds: 10
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {slug}-svc
+  name: {slug}
   labels:
-    app: {slug}
+    app.kubernetes.io/name: {slug}
 spec:
   type: ClusterIP
   selector:
-    app: {slug}
+    app.kubernetes.io/name: {slug}
   ports:
     - port: 80
-      targetPort: {port}
+      targetPort: http
+      protocol: TCP
       name: http
 "
         )
@@ -3678,25 +3782,43 @@ on:
   pull_request:
     branches: [ \"main\", \"master\" ]
 
+concurrency:
+  group: ${{{{ github.workflow }}}}-${{{{ github.ref }}}}
+  cancel-in-progress: true
+
 jobs:
-  validate-and-build:
+  validate-build-scan:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Validate Compose Configuration
+        run: |
+          docker compose -f .opsforge/compose.yaml config -q
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build Application Container
-        uses: docker/build-push-action@v5
+      - name: Build Immutable Container Image
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: .opsforge/Dockerfile
           push: false
-          tags: {slug}:latest
+          load: true
+          tags: {slug}:${{{{ github.sha }}}}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Vulnerability Scan (Trivy HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          image-ref: {slug}:${{{{ github.sha }}}}
+          format: table
+          exit-code: 1
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
 "
         )
     }
@@ -6365,7 +6487,7 @@ pub fn run_self_test() {
         let settings = Settings::new(target);
         let ins = Inspector::inspect(&settings.target, settings.explicit_entry.as_deref()).unwrap();
         let plan = Planner::build(&settings, ins).unwrap();
-        assert!(Renderer::dockerfile(&plan).contains("USER app"));
+        assert!(Renderer::dockerfile(&plan).contains("USER 10001:10001"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6977,7 +7099,7 @@ pub fn run_self_test() {
         let df = Renderer::dockerfile(&plan);
         assert!(df.contains("ARG GO_IMAGE=golang:1.23-alpine"));
         assert!(df.contains("CGO_ENABLED=0"));
-        assert!(df.contains("USER app"));
+        assert!(df.contains("USER 10001:10001"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6996,7 +7118,7 @@ pub fn run_self_test() {
         let df = Renderer::dockerfile(&plan);
         assert!(df.contains("ARG RUST_IMAGE=rust:1.80-alpine"));
         assert!(df.contains("cargo build --release"));
-        assert!(df.contains("USER app"));
+        assert!(df.contains("USER 10001:10001"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7014,7 +7136,7 @@ pub fn run_self_test() {
         let df = Renderer::dockerfile(&plan);
         assert!(df.contains("eclipse-temurin:21-jdk-alpine"));
         assert!(df.contains("ARG JAVA_IMAGE=eclipse-temurin:21-jre-alpine"));
-        assert!(df.contains("USER app"));
+        assert!(df.contains("USER 10001:10001"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7131,7 +7253,7 @@ pub fn run_self_test() {
         assert!(df.contains("backend/requirements.txt"), "df:\n{}", df);
         assert!(df.contains("PYTHONPATH=/app/backend:/app"), "df:\n{}", df);
         assert!(df.contains("FROM node:20-alpine AS frontend-builder"), "df:\n{}", df);
-        assert!(df.contains("COPY --from=frontend-builder --chown=app:app /frontend/dist /app/frontend/dist"), "df:\n{}", df);
+        assert!(df.contains("COPY --from=frontend-builder --chown=10001:10001 /frontend/dist /app/frontend/dist"), "df:\n{}", df);
 
         let out_dir = dir.join(OUTPUT_DIR);
         fs::create_dir_all(&out_dir).unwrap();
@@ -7229,6 +7351,7 @@ pub fn run_self_test() {
         fs::write(dir.join("main.py"), "from fastapi import FastAPI\napp = FastAPI()\n").unwrap();
         let target = target_for_path(&dir).unwrap();
         let mut settings = Settings::new(target);
+        settings.mode = Mode::Mlops;
         settings.health_path = Some("/health".to_string());
         let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
         let (chart_name, files) = Renderer::helm_chart(&plan);
@@ -7265,6 +7388,36 @@ pub fn run_self_test() {
         assert!(cy.contains("localhost,127.0.0.1,mlflow,mlflow:5000,app,host.docker.internal"));
         assert!(!cy.contains("ollama/ollama:latest"));
         assert!(cy.contains("ollama/ollama:0.6.2"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_134_enterprise_prod_grade_artifacts() {
+        let dir = make_test_dir("t134_prod");
+        fs::write(dir.join("requirements.txt"), "fastapi==0.115.0\nuvicorn==0.30.0\nmlflow==2.18.0\n").unwrap();
+        fs::write(dir.join("app.py"), "from fastapi import FastAPI\nimport mlflow\napp = FastAPI()\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let mut settings = Settings::new(target);
+        settings.mode = Mode::Mlops;
+        settings.health_path = Some("/health".to_string());
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        let df = Renderer::dockerfile(&plan);
+        assert!(df.contains("COPY \"requirements.txt\" \"/build/requirements.txt\""), "df:\n{}", df);
+        assert!(!df.contains("COPY . /build"), "df:\n{}", df);
+        assert!(df.contains("USER 10001:10001"));
+        assert!(df.contains("STOPSIGNAL SIGTERM"));
+        let cy = Renderer::compose(&plan);
+        assert!(cy.matches("no-new-privileges:true").count() >= 2);
+        let k8s = Renderer::k8s(&plan);
+        assert!(k8s.contains("runAsUser: 10001"));
+        assert!(k8s.contains("startupProbe:"));
+        assert!(k8s.contains("kind: ServiceAccount"));
+        let ci = Renderer::ci(&plan);
+        assert!(ci.contains("actions/checkout@v6"));
+        assert!(ci.contains("aquasecurity/trivy-action"));
+        let (_, helm) = Renderer::helm_chart(&plan);
+        assert!(helm.contains_key("templates/serviceaccount.yaml"));
+        assert!(helm.contains_key("templates/pdb.yaml"));
+        assert!(helm["values.yaml"].contains("runAsUser: 10001"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7419,6 +7572,7 @@ pub fn run_self_test() {
     run_test!(test_131_native_libs_modern_pms_and_postgres);
     run_test!(test_132_helm_chart_generation);
     run_test!(test_133_audit_hardening_json_escape_mlflow_and_ollama);
+    run_test!(test_134_enterprise_prod_grade_artifacts);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);

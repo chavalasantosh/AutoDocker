@@ -3306,7 +3306,7 @@ class Renderer:
                 f"COPY {i.frontend_dir}/ ./\n"
                 f"{fe_build_cmd}"
             )
-            fe_copy_app = f"COPY --from=frontend-builder --chown=app:app /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
+            fe_copy_app = f"COPY --from=frontend-builder --chown=10001:10001 /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
             fe_copy_nonroot = f"COPY --from=frontend-builder /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
             fe_copy_dotnet = f"COPY --from=frontend-builder /frontend/{i.frontend_dist} /app/{i.frontend_dir}/{i.frontend_dist}\n"
 
@@ -3380,11 +3380,12 @@ class Renderer:
                 + "COPY . .\n"
                 f"RUN CGO_ENABLED=0 GOOS=linux go build -ldflags=\"-w -s\" -o /build/app {go_pkg}\n\n"
                 "FROM alpine:3.20 AS runtime\n"
-                "RUN apk add --no-cache ca-certificates && addgroup -S app && adduser -S app -G app\n"
+                "RUN apk add --no-cache ca-certificates && addgroup -S -g 10001 app && adduser -S -u 10001 -G app app\n"
                 "WORKDIR /app\n"
-                "COPY --from=builder --chown=app:app /build/app /app/app\n"
+                "COPY --from=builder --chown=10001:10001 /build/app /app/app\n"
                 f"{fe_copy_app}"
-                "USER app\n"
+                "USER 10001:10001\n"
+                "STOPSIGNAL SIGTERM\n"
                 f"{expose}"
                 f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
             )
@@ -3400,11 +3401,12 @@ class Renderer:
                 "COPY . .\n"
                 "RUN find src -name '*.rs' -exec touch {} + && cargo build --release && (cp target/release/$(cargo metadata --no-deps --format-version 1 2>/dev/null | grep -o '\"name\":\"[^\"]*\"' | head -1 | cut -d '\"' -f4 || echo app) /build/app 2>/dev/null || (find target/release -maxdepth 1 -type f -executable | head -1 | xargs -I {} cp {} /build/app))\n\n"
                 "FROM alpine:3.20 AS runtime\n"
-                "RUN apk add --no-cache ca-certificates && addgroup -S app && adduser -S app -G app\n"
+                "RUN apk add --no-cache ca-certificates && addgroup -S -g 10001 app && adduser -S -u 10001 -G app app\n"
                 "WORKDIR /app\n"
-                "COPY --from=builder --chown=app:app /build/app /app/app\n"
+                "COPY --from=builder --chown=10001:10001 /build/app /app/app\n"
                 f"{fe_copy_app}"
-                "USER app\n"
+                "USER 10001:10001\n"
+                "STOPSIGNAL SIGTERM\n"
                 f"{expose}"
                 f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
             )
@@ -3422,11 +3424,12 @@ class Renderer:
                 "RUN JAR=$(find target build/libs -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' ! -name '*-plain.jar' 2>/dev/null | head -n 1) && test -n \"$JAR\" && cp \"$JAR\" /build/app.jar\n\n"
                 f"ARG JAVA_IMAGE={base}\n"
                 "FROM ${JAVA_IMAGE} AS runtime\n"
-                "RUN addgroup -S app && adduser -S app -G app\n"
+                "RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app\n"
                 "WORKDIR /app\n"
-                "COPY --from=builder --chown=app:app /build/app.jar /app/app.jar\n"
+                "COPY --from=builder --chown=10001:10001 /build/app.jar /app/app.jar\n"
                 f"{fe_copy_app}"
-                "USER app\n"
+                "USER 10001:10001\n"
+                "STOPSIGNAL SIGTERM\n"
                 f"{expose}"
                 f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
             )
@@ -3463,10 +3466,20 @@ class Renderer:
             if requirements and not re.fullmatch(r"[A-Za-z0-9_./-]+", requirements):
                 raise OpsError(f"Invalid dependency filename: {requirements}")
             if requirements and requirements.endswith(".txt"):
-                # Local -r includes and editable installs must remain available for pip.
                 quoted_req = shlex.quote(requirements)
-                setup = ("COPY . /build\n"
-                         f"RUN /opt/venv/bin/python -m pip install --no-cache-dir -r {quoted_req}")
+                needs_full_ctx = False
+                try:
+                    req_txt_body = (i.root / requirements).read_text(encoding="utf-8", errors="replace")[:100_000]
+                    if re.search(r"(?m)^\s*(-r\s|--requirement|-e\s|--editable|\.($|[\s/])|file:)", req_txt_body):
+                        needs_full_ctx = True
+                except OSError:
+                    needs_full_ctx = True
+                if needs_full_ctx:
+                    setup = ("COPY . /build\n"
+                             f"RUN /opt/venv/bin/python -m pip install --no-cache-dir -r {quoted_req}")
+                else:
+                    setup = (f"COPY {quoted_req} /build/{quoted_req}\n"
+                             f"RUN /opt/venv/bin/python -m pip install --no-cache-dir -r {quoted_req}")
             elif req_name in ("pyproject.toml", "setup.py", "setup.cfg"):
                 req_dir_abs = i.root if req_parent in ("", ".") else (i.root / req_parent)
                 cd_prefix = f"cd {shlex.quote(req_parent)} && " if req_parent not in ("", ".") else ""
@@ -3482,19 +3495,25 @@ class Renderer:
                                 has_poetry = True
                         except OSError:
                             pass
+                lock_prefix = f"{req_parent}/" if req_parent not in ("", ".") else ""
                 if has_uv_lock:
                     setup = (
-                        "COPY . /build\n"
+                        f"COPY {shlex.quote(lock_prefix + 'pyproject.toml')} {shlex.quote(lock_prefix + 'uv.lock')} /build/{lock_prefix}\n"
                         "RUN /opt/venv/bin/python -m pip install --no-cache-dir uv && "
                         f"{cd_prefix}/opt/venv/bin/uv export --frozen --no-dev --no-emit-project -o /tmp/req.txt && "
                         "/opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/req.txt"
                     )
                 elif has_poetry:
+                    poetry_lock_copy = (
+                        f"COPY {shlex.quote(lock_prefix + 'pyproject.toml')} {shlex.quote(lock_prefix + 'poetry.lock')} /build/{lock_prefix}\n"
+                        if (req_dir_abs / "poetry.lock").is_file()
+                        else f"COPY {shlex.quote(lock_prefix + 'pyproject.toml')} /build/{lock_prefix}\n"
+                    )
                     setup = (
-                        "COPY . /build\n"
-                        "RUN /opt/venv/bin/python -m pip install --no-cache-dir poetry poetry-plugin-export && "
-                        f"{cd_prefix}/opt/venv/bin/poetry export --without-hashes --only main -f requirements.txt -o /tmp/req.txt && "
-                        "/opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/req.txt"
+                        poetry_lock_copy
+                        + "RUN /opt/venv/bin/python -m pip install --no-cache-dir poetry poetry-plugin-export && "
+                        + f"{cd_prefix}/opt/venv/bin/poetry export --without-hashes --only main -f requirements.txt -o /tmp/req.txt && "
+                        + "/opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/req.txt"
                     )
                 else:
                     install_target = "." if req_parent in ("", ".") else shlex.quote(f"./{req_parent}")
@@ -3563,12 +3582,12 @@ class Renderer:
                 "WORKDIR /app\n"
                 f"{sys_runtime_cmd}"
                 + (
-                    "RUN addgroup -S app && adduser -S app -G app && chown app:app /app\n"
+                    "RUN addgroup -S -g 10001 app && adduser -S -u 10001 -G app app && chown 10001:10001 /app\n"
                     "ENV HOME=/home/app\n"
                     "COPY --from=builder /opt/venv /opt/venv\n"
-                    "COPY --chown=app:app . /app\n"
+                    "COPY --chown=10001:10001 . /app\n"
                     f"{fe_copy_app}"
-                    "USER app\n"
+                    "USER 10001:10001\n"
                     if "alpine" in base
                     else (
                         "COPY --from=builder /opt/venv /opt/venv\n"
@@ -3577,15 +3596,17 @@ class Renderer:
                         "USER nonroot\n"
                         if ("distroless" in base or "chainguard" in base)
                         else (
-                            "RUN groupadd --system app && useradd --system --gid app --create-home --home-dir /home/app app && chown app:app /app\n"
+                            "RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /home/app app && chown 10001:10001 /app\n"
                             "ENV HOME=/home/app\n"
                             "COPY --from=builder /opt/venv /opt/venv\n"
-                            "COPY --chown=app:app . /app\n"
+                            "COPY --chown=10001:10001 . /app\n"
                             f"{fe_copy_app}"
-                            "USER app\n"
+                            "USER 10001:10001\n"
                         )
                     )
                 )
+                + f'LABEL org.opencontainers.image.title={json.dumps(i.root.name)} org.opencontainers.image.managed-by="auto-docker"\n'
+                + "STOPSIGNAL SIGTERM\n"
                 + f"{expose}"
                 f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
             )
@@ -3679,11 +3700,15 @@ class Renderer:
             }
         composition["services"]["app"] = app
         volumes: dict[str, None] = {}
+        log_cfg = {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}}
         if "mlflow" in plan.services:
             mlport = published['mlflow'].host
             composition["services"]["mlflow"] = {
                 "image": service_images.get('mlflow', 'ghcr.io/mlflow/mlflow:v3.7.0'),
                 "restart": "unless-stopped",
+                "security_opt": ["no-new-privileges:true"],
+                "cap_drop": ["ALL"],
+                "logging": log_cfg,
                 "command": ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000",
                             "--backend-store-uri", "sqlite:////mlflow/mlflow.db",
                             "--artifacts-destination", "/mlflow/artifacts",
@@ -3704,6 +3729,9 @@ class Renderer:
             ollama: dict[str, Any] = {
                 "image": service_images.get('ollama', 'ollama/ollama:0.6.2'),
                 "restart": "unless-stopped",
+                "security_opt": ["no-new-privileges:true"],
+                "cap_drop": ["ALL"],
+                "logging": log_cfg,
                 "ports": [f"127.0.0.1:{ollama_port}:11434"],
                 "volumes": ["ollama-data:/root/.ollama"],
                 "healthcheck": {
@@ -3722,6 +3750,10 @@ class Renderer:
             composition["services"]["redis"] = {
                 "image": service_images.get('redis', 'redis:7.4-alpine'),
                 "restart": "unless-stopped",
+                "security_opt": ["no-new-privileges:true"],
+                "cap_drop": ["ALL"],
+                "cap_add": ["CHOWN", "SETGID", "SETUID"],
+                "logging": log_cfg,
                 "command": ["redis-server", "--appendonly", "yes"],
                 "volumes": ["redis-data:/data"],
                 "healthcheck": {
@@ -3736,6 +3768,8 @@ class Renderer:
                 "image": service_images.get('postgres', 'postgres:16-alpine'),
                 "restart": "unless-stopped",
                 "security_opt": ["no-new-privileges:true"],
+                "cap_drop": ["ALL"],
+                "cap_add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"],
                 "environment": {
                     "POSTGRES_DB": "app",
                     "POSTGRES_USER": "app",
@@ -3756,6 +3790,9 @@ class Renderer:
             composition["services"]["frontend"] = {
                 "build": {"context": "..", "dockerfile": f"{OUTPUT}/Dockerfile.frontend"},
                 "restart": "unless-stopped",
+                "security_opt": ["no-new-privileges:true"],
+                "cap_drop": ["ALL"],
+                "cap_add": ["CHOWN", "NET_BIND_SERVICE", "SETGID", "SETUID"],
                 "ports": [f"127.0.0.1:{fe_port}:80"],
                 "depends_on": {"app": {"condition": "service_healthy"}},
                 "logging": {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
@@ -3765,6 +3802,9 @@ class Renderer:
             prom_svc: dict[str, Any] = {
                 "image": service_images.get('prometheus', 'prom/prometheus:v3.0.1'),
                 "restart": "unless-stopped",
+                "security_opt": ["no-new-privileges:true"],
+                "cap_drop": ["ALL"],
+                "logging": log_cfg,
                 "command": [
                     "--config.file=/etc/prometheus/prometheus.yml",
                     "--storage.tsdb.path=/prometheus",
@@ -3789,6 +3829,9 @@ class Renderer:
             graf_svc: dict[str, Any] = {
                 "image": service_images.get('grafana', 'grafana/grafana:11.4.0'),
                 "restart": "unless-stopped",
+                "security_opt": ["no-new-privileges:true"],
+                "cap_drop": ["ALL"],
+                "logging": log_cfg,
                 "environment": {
                     "GF_SECURITY_ADMIN_PASSWORD": graf_password,
                     "GF_USERS_ALLOW_SIGN_UP": "false",
@@ -3807,7 +3850,7 @@ class Renderer:
             composition["services"]["grafana"] = graf_svc
             volumes["grafana-data"] = None
         if volumes:
-            composition["volumes"] = {name: None for name in volumes}
+            composition["volumes"] = {name: {} for name in volumes}
         # Dockerfile-specific ignore is supported next to .opsforge/Dockerfile.
         ignore = """# Scoped to .opsforge/Dockerfile (build context is the project root)
 .git
@@ -3945,7 +3988,7 @@ auto_docker_*.py
         data = {
             "Dockerfile": dockerfile,
             "Dockerfile.dockerignore": ignore,
-            "compose.yaml": "# Generated by Auto Docker 3.0 RC3; localhost-only published ports.\n" + yaml_dump(composition) + "\n",
+            "compose.yaml": f"# Generated by Auto Docker {VERSION}; localhost-only published ports.\n" + yaml_dump(composition) + "\n",
             "INSTRUCTIONS.txt": notes,
         }
         if standalone_fe and i.frontend_dir:
@@ -4020,7 +4063,7 @@ auto_docker_*.py
         chart_name = raw_name[:53].rstrip("-") or "app"
         port = plan.port or 8000
         replicas = max(1, plan.replicas or 1)
-        cpu_limit = str(plan.cpus) if plan.cpus else "500m"
+        cpu_limit = str(plan.cpus) if plan.cpus else "1"
         mem_limit = str(plan.memory) if plan.memory else "512Mi"
         is_web = plan.execution_kind == "web"
         lang = getattr(plan.inspection, "language", "python")
@@ -4070,6 +4113,10 @@ auto_docker_*.py
             "        - path: /\n"
             "          pathType: Prefix\n"
             "  tls: []\n\n"
+            "serviceAccount:\n"
+            "  create: true\n"
+            "  automount: false\n"
+            "  annotations: {}\n\n"
             "resources:\n"
             "  requests:\n"
             '    cpu: "100m"\n'
@@ -4082,8 +4129,15 @@ auto_docker_*.py
             f"  minReplicas: {replicas}\n"
             "  maxReplicas: 5\n"
             "  targetCPUUtilizationPercentage: 80\n\n"
+            "podDisruptionBudget:\n"
+            f"  enabled: {'true' if replicas > 1 else 'false'}\n"
+            "  minAvailable: 1\n\n"
+            "terminationGracePeriodSeconds: 30\n\n"
             "podSecurityContext:\n"
             "  runAsNonRoot: true\n"
+            "  runAsUser: 10001\n"
+            "  runAsGroup: 10001\n"
+            "  fsGroup: 10001\n"
             "  seccompProfile:\n"
             "    type: RuntimeDefault\n\n"
             "securityContext:\n"
@@ -4119,29 +4173,36 @@ auto_docker_*.py
         )
 
         probe_block = (
+            "          startupProbe:\n"
+            "            httpGet:\n"
+            f"              path: {plan.health_path}\n"
+            "              port: http\n"
+            "            failureThreshold: 30\n"
+            "            periodSeconds: 5\n"
             "          livenessProbe:\n"
             "            httpGet:\n"
             f"              path: {plan.health_path}\n"
             "              port: http\n"
-            "            initialDelaySeconds: 15\n"
             "            periodSeconds: 15\n"
             "          readinessProbe:\n"
             "            httpGet:\n"
             f"              path: {plan.health_path}\n"
             "              port: http\n"
-            "            initialDelaySeconds: 10\n"
             "            periodSeconds: 10\n"
             if plan.health_path
             else
+            "          startupProbe:\n"
+            "            tcpSocket:\n"
+            "              port: http\n"
+            "            failureThreshold: 30\n"
+            "            periodSeconds: 5\n"
             "          livenessProbe:\n"
             "            tcpSocket:\n"
             "              port: http\n"
-            "            initialDelaySeconds: 15\n"
             "            periodSeconds: 15\n"
             "          readinessProbe:\n"
             "            tcpSocket:\n"
             "              port: http\n"
-            "            initialDelaySeconds: 10\n"
             "            periodSeconds: 10\n"
         )
 
@@ -4168,9 +4229,18 @@ auto_docker_*.py
                 f'      {{{{- include "{chart_name}.selectorLabels" . | nindent 6 }}}}\n'
                 "  template:\n"
                 "    metadata:\n"
+                "      annotations:\n"
+                '        prometheus.io/scrape: "true"\n'
+                '        prometheus.io/path: "/metrics"\n'
+                f'        prometheus.io/port: "{port}"\n'
                 "      labels:\n"
                 f'        {{{{- include "{chart_name}.selectorLabels" . | nindent 8 }}}}\n'
                 "    spec:\n"
+                "      {{- if .Values.serviceAccount.create }}\n"
+                f'      serviceAccountName: {{{{ include "{chart_name}.fullname" . }}}}\n'
+                "      {{- end }}\n"
+                "      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}\n"
+                "      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}\n"
                 "      securityContext:\n"
                 "        {{- toYaml .Values.podSecurityContext | nindent 8 }}\n"
                 "      containers:\n"
@@ -4277,6 +4347,32 @@ auto_docker_*.py
                 "          averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }}\n"
                 "{{- end }}\n"
             )
+            files["templates/serviceaccount.yaml"] = (
+                "{{- if .Values.serviceAccount.create -}}\n"
+                "apiVersion: v1\n"
+                "kind: ServiceAccount\n"
+                "metadata:\n"
+                f'  name: {{{{ include "{chart_name}.fullname" . }}}}\n'
+                "  labels:\n"
+                f'    {{{{- include "{chart_name}.labels" . | nindent 4 }}}}\n'
+                "automountServiceAccountToken: {{ .Values.serviceAccount.automount }}\n"
+                "{{- end }}\n"
+            )
+            files["templates/pdb.yaml"] = (
+                "{{- if .Values.podDisruptionBudget.enabled -}}\n"
+                "apiVersion: policy/v1\n"
+                "kind: PodDisruptionBudget\n"
+                "metadata:\n"
+                f'  name: {{{{ include "{chart_name}.fullname" . }}}}\n'
+                "  labels:\n"
+                f'    {{{{- include "{chart_name}.labels" . | nindent 4 }}}}\n'
+                "spec:\n"
+                "  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}\n"
+                "  selector:\n"
+                "    matchLabels:\n"
+                f'      {{{{- include "{chart_name}.selectorLabels" . | nindent 6 }}}}\n'
+                "{{- end }}\n"
+            )
             files["templates/NOTES.txt"] = (
                 f"Deployed {chart_name} via Auto Docker Helm chart.\n"
                 "Forward local traffic with:\n"
@@ -4324,148 +4420,251 @@ auto_docker_*.py
         cpu_limit = f'"{plan.cpus}"' if plan.cpus else '"1"'
         mem_limit = f'"{plan.memory}"' if plan.memory else '"512Mi"'
         cmd_json = json.dumps(list(plan.command))
+        lang = getattr(plan.inspection, "language", "python")
+
+        env_items: list[str] = []
+        if lang == "python":
+            env_items.append('            - name: PYTHONUNBUFFERED\n              value: "1"')
+        elif lang == "nodejs":
+            env_items.append('            - name: NODE_ENV\n              value: "production"')
+        if "mlflow" in plan.services:
+            env_items.append('            - name: MLFLOW_TRACKING_URI\n              value: "http://mlflow:5000"')
+        if "ollama" in plan.services:
+            env_items.append('            - name: OLLAMA_BASE_URL\n              value: "http://ollama:11434"')
+        if "redis" in plan.services:
+            env_items.append('            - name: REDIS_URL\n              value: "redis://redis:6379/0"')
+        if "postgres" in plan.services:
+            env_items.append(
+                "            - name: DATABASE_URL\n"
+                "              valueFrom:\n"
+                "                secretKeyRef:\n"
+                f"                  name: {slug}-secrets\n"
+                "                  key: database-url\n"
+                "                  optional: true"
+            )
+        env_yaml = ("\n" + "\n".join(env_items)) if env_items else " []"
 
         if plan.execution_kind == "batch":
             return (
+                "apiVersion: v1\n"
+                "kind: ServiceAccount\n"
+                "metadata:\n"
+                f"  name: {slug}\n"
+                "  labels:\n"
+                f"    app.kubernetes.io/name: {slug}\n"
+                "automountServiceAccountToken: false\n"
+                "---\n"
                 "apiVersion: batch/v1\n"
                 "kind: Job\n"
                 "metadata:\n"
                 f"  name: {slug}-job\n"
                 "  labels:\n"
-                f"    app: {slug}\n"
+                f"    app.kubernetes.io/name: {slug}\n"
                 "spec:\n"
                 "  backoffLimit: 3\n"
                 "  template:\n"
                 "    metadata:\n"
-                f"      labels:\n"
-                f"        app: {slug}\n"
+                "      labels:\n"
+                f"        app.kubernetes.io/name: {slug}\n"
                 "    spec:\n"
+                f"      serviceAccountName: {slug}\n"
+                "      automountServiceAccountToken: false\n"
                 "      restartPolicy: Never\n"
                 "      securityContext:\n"
                 "        runAsNonRoot: true\n"
-                "        runAsUser: 1000\n"
-                "        fsGroup: 1000\n"
+                "        runAsUser: 10001\n"
+                "        runAsGroup: 10001\n"
+                "        fsGroup: 10001\n"
+                "        seccompProfile:\n"
+                "          type: RuntimeDefault\n"
                 "      containers:\n"
                 f"        - name: {slug}\n"
-                f"          image: {slug}:latest\n"
+                f"          image: ghcr.io/your-org/{slug}:0.1.0\n"
+                "          imagePullPolicy: IfNotPresent\n"
+                "          securityContext:\n"
+                "            allowPrivilegeEscalation: false\n"
+                "            capabilities:\n"
+                "              drop:\n"
+                "                - ALL\n"
                 f"          command: {cmd_json}\n"
-                "          env:\n"
-                '            - name: PYTHONUNBUFFERED\n'
-                '              value: "1"\n'
+                f"          env:{env_yaml}\n"
                 "          resources:\n"
                 "            requests:\n"
-                '              cpu: 100m\n'
-                '              memory: 128Mi\n'
+                "              cpu: 100m\n"
+                "              memory: 128Mi\n"
                 "            limits:\n"
                 f"              cpu: {cpu_limit}\n"
                 f"              memory: {mem_limit}\n"
             )
 
+        pdb_block = ""
+        if replicas > 1:
+            pdb_block = (
+                "---\n"
+                "apiVersion: policy/v1\n"
+                "kind: PodDisruptionBudget\n"
+                "metadata:\n"
+                f"  name: {slug}\n"
+                "  labels:\n"
+                f"    app.kubernetes.io/name: {slug}\n"
+                "spec:\n"
+                "  minAvailable: 1\n"
+                "  selector:\n"
+                "    matchLabels:\n"
+                f"      app.kubernetes.io/name: {slug}\n"
+            )
+
         return (
+            "apiVersion: v1\n"
+            "kind: ServiceAccount\n"
+            "metadata:\n"
+            f"  name: {slug}\n"
+            "  labels:\n"
+            f"    app.kubernetes.io/name: {slug}\n"
+            "automountServiceAccountToken: false\n"
+            "---\n"
             "apiVersion: apps/v1\n"
             "kind: Deployment\n"
             "metadata:\n"
             f"  name: {slug}\n"
             "  labels:\n"
-            f"    app: {slug}\n"
+            f"    app.kubernetes.io/name: {slug}\n"
             "spec:\n"
             f"  replicas: {replicas}\n"
             "  selector:\n"
             "    matchLabels:\n"
-            f"      app: {slug}\n"
+            f"      app.kubernetes.io/name: {slug}\n"
             "  template:\n"
             "    metadata:\n"
-            f"      labels:\n"
-            f"        app: {slug}\n"
+            "      annotations:\n"
+            '        prometheus.io/scrape: "true"\n'
+            '        prometheus.io/path: "/metrics"\n'
+            f'        prometheus.io/port: "{port}"\n'
+            "      labels:\n"
+            f"        app.kubernetes.io/name: {slug}\n"
             "    spec:\n"
+            f"      serviceAccountName: {slug}\n"
+            "      automountServiceAccountToken: false\n"
+            "      terminationGracePeriodSeconds: 30\n"
             "      securityContext:\n"
             "        runAsNonRoot: true\n"
-            "        runAsUser: 1000\n"
-            "        fsGroup: 1000\n"
+            "        runAsUser: 10001\n"
+            "        runAsGroup: 10001\n"
+            "        fsGroup: 10001\n"
+            "        seccompProfile:\n"
+            "          type: RuntimeDefault\n"
             "      containers:\n"
             f"        - name: {slug}\n"
-            f"          image: {slug}:latest\n"
+            f"          image: ghcr.io/your-org/{slug}:0.1.0\n"
             "          imagePullPolicy: IfNotPresent\n"
+            "          securityContext:\n"
+            "            allowPrivilegeEscalation: false\n"
+            "            capabilities:\n"
+            "              drop:\n"
+            "                - ALL\n"
             f"          command: {cmd_json}\n"
-            "          env:\n"
-            '            - name: PYTHONUNBUFFERED\n'
-            '              value: "1"\n'
+            f"          env:{env_yaml}\n"
             "          ports:\n"
             f"            - containerPort: {port}\n"
             "              name: http\n"
+            "              protocol: TCP\n"
             "          resources:\n"
             "            requests:\n"
-            '              cpu: 100m\n'
-            '              memory: 128Mi\n'
+            "              cpu: 100m\n"
+            "              memory: 128Mi\n"
             "            limits:\n"
             f"              cpu: {cpu_limit}\n"
             f"              memory: {mem_limit}\n"
+            "          startupProbe:\n"
+            "            httpGet:\n"
+            f"              path: {health}\n"
+            "              port: http\n"
+            "            failureThreshold: 30\n"
+            "            periodSeconds: 5\n"
             "          livenessProbe:\n"
             "            httpGet:\n"
             f"              path: {health}\n"
-            f"              port: {port}\n"
-            "            initialDelaySeconds: 15\n"
-            "            periodSeconds: 20\n"
+            "              port: http\n"
+            "            periodSeconds: 15\n"
             "          readinessProbe:\n"
             "            httpGet:\n"
             f"              path: {health}\n"
-            f"              port: {port}\n"
-            "            initialDelaySeconds: 5\n"
+            "              port: http\n"
             "            periodSeconds: 10\n"
             "---\n"
             "apiVersion: v1\n"
             "kind: Service\n"
             "metadata:\n"
-            f"  name: {slug}-svc\n"
+            f"  name: {slug}\n"
             "  labels:\n"
-            f"    app: {slug}\n"
+            f"    app.kubernetes.io/name: {slug}\n"
             "spec:\n"
             "  type: ClusterIP\n"
             "  selector:\n"
-            f"    app: {slug}\n"
+            f"    app.kubernetes.io/name: {slug}\n"
             "  ports:\n"
-            f"    - port: 80\n"
-            f"      targetPort: {port}\n"
+            "    - port: 80\n"
+            "      targetPort: http\n"
+            "      protocol: TCP\n"
             "      name: http\n"
+            f"{pdb_block}"
         )
 
     def render_ci(self, plan: Plan) -> str:
         slug = re.sub(r"[^a-z0-9-]", "-", plan.inspection.root.name.lower()).strip("-")[:24] or "app"
+        port = plan.port or 8000
+        smoke_step = (
+            "      - name: Container Boot & Health Smoke Check\n"
+            "        run: |\n"
+            f"          docker run -d --name {slug}-smoke -p 127.0.0.1:{port}:{port} {slug}:${{{{ github.sha }}}}\n"
+            f"          trap 'docker logs {slug}-smoke || true; docker rm -f {slug}-smoke || true' EXIT\n"
+            "          sleep 4\n"
+            f"          docker ps --filter name={slug}-smoke --filter status=running | grep -q {slug}-smoke\n\n"
+            if plan.execution_kind == "web"
+            else ""
+        )
         return (
             "name: Auto Docker CI Pipeline\n\n"
             "on:\n"
             "  push:\n"
-            "    branches: [ \"main\", \"master\" ]\n"
+            '    branches: [ "main", "master" ]\n'
             "  pull_request:\n"
-            "    branches: [ \"main\", \"master\" ]\n\n"
+            '    branches: [ "main", "master" ]\n\n'
+            "concurrency:\n"
+            "  group: ${{ github.workflow }}-${{ github.ref }}\n"
+            "  cancel-in-progress: true\n\n"
             "jobs:\n"
-            "  validate-and-build:\n"
+            "  validate-build-scan:\n"
             "    runs-on: ubuntu-latest\n"
             "    steps:\n"
             "      - name: Check out repository\n"
-            "        uses: actions/checkout@v4\n\n"
-            "      - name: Set up Python\n"
-            "        uses: actions/setup-python@v5\n"
-            "        with:\n"
-            '          python-version: "3.11"\n\n'
-            "      - name: Verify Auto Docker Static Integrity\n"
+            "        uses: actions/checkout@v6\n\n"
+            "      - name: Validate Compose Configuration\n"
             "        run: |\n"
-            "          python auto_docker.py audit .\n\n"
+            "          docker compose -f .opsforge/compose.yaml config -q\n\n"
             "      - name: Set up Docker Buildx\n"
             "        uses: docker/setup-buildx-action@v3\n\n"
-            "      - name: Build Application Container\n"
-            "        uses: docker/build-push-action@v5\n"
+            "      - name: Build Immutable Container Image\n"
+            "        uses: docker/build-push-action@v6\n"
             "        with:\n"
             "          context: .\n"
             "          file: .opsforge/Dockerfile\n"
             "          push: false\n"
-            f"          tags: {slug}:latest\n"
+            "          load: true\n"
+            f"          tags: {slug}:${{{{ github.sha }}}}\n"
             "          cache-from: type=gha\n"
-            "          cache-to: type=gha,mode=max\n"
+            "          cache-to: type=gha,mode=max\n\n"
+            f"{smoke_step}"
+            "      - name: Vulnerability Scan (Trivy HIGH/CRITICAL)\n"
+            "        uses: aquasecurity/trivy-action@0.29.0\n"
+            "        with:\n"
+            f"          image-ref: {slug}:${{{{ github.sha }}}}\n"
+            "          format: table\n"
+            "          exit-code: 1\n"
+            "          ignore-unfixed: true\n"
+            "          severity: CRITICAL,HIGH\n"
         )
 
-
-# ---------- Transactional filesystem and Docker execution ----------
 
 class ProjectLock:
     """Cross-process, process-aware locking with conservative stale recovery.
@@ -6407,7 +6606,7 @@ class OfflineDeploymentAudit:
             return False, ['FAIL: Invalid runtime manifest metadata']
         failures = []
         warnings = []
-        if not any(user in dockerfile for user in ('USER app', 'USER node', 'USER bun', 'USER nonroot', 'USER $APP_UID', 'nginx:alpine', 'USER nginx')):
+        if not any(user in dockerfile for user in ('USER 10001:10001', 'USER 10001', 'USER app', 'USER node', 'USER bun', 'USER nonroot', 'USER $APP_UID', 'nginx:alpine', 'USER nginx')):
             failures.append('FAIL: Generated app image lacks an unprivileged non-root user')
         if 'CMD [' not in dockerfile:
             failures.append('FAIL: Generated app image lacks exec-form CMD')
@@ -11451,8 +11650,8 @@ def self_test() -> bool:
         def test_runtime_has_writable_app_directory(self):
             _, files = self.config(Mode.BASE)
             dockerfile = files["Dockerfile"]
-            self.assertIn("chown app:app /app", dockerfile)
-            self.assertIn("USER app", dockerfile)
+            self.assertIn("chown 10001:10001 /app", dockerfile)
+            self.assertIn("USER 10001:10001", dockerfile)
 
         def test_web_service_restarts(self):
             (self.root / "service.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
@@ -12187,7 +12386,7 @@ def self_test() -> bool:
             target = target_for(str(self.root / 'service.py'))
             files = Renderer().files(Planner().build(Settings(target, dependency_mode='infer'), Inspector().inspect(target)))
             self.assertNotIn('COPY . /build', files['Dockerfile'])
-            self.assertIn('COPY --chown=app:app . /app', files['Dockerfile'])
+            self.assertIn('COPY --chown=10001:10001 . /app', files['Dockerfile'])
             self.assertEqual(set(files), {'Dockerfile','Dockerfile.dockerignore','compose.yaml','INSTRUCTIONS.txt','manifest.json'})
 
         def test_dependency_audit_fastapi_needs_uvicorn(self):
@@ -16145,7 +16344,7 @@ except ImportError:
                 files = Renderer().files(plan)
                 self.assertIn("ARG GO_IMAGE=golang:1.23-alpine", files["Dockerfile"])
                 self.assertIn("CGO_ENABLED=0", files["Dockerfile"])
-                self.assertIn("USER app", files["Dockerfile"])
+                self.assertIn("USER 10001:10001", files["Dockerfile"])
 
         def test_rc12_polyglot_rust_detection_and_dockerfile(self):
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -16162,7 +16361,7 @@ except ImportError:
                 files = Renderer().files(plan)
                 self.assertIn("ARG RUST_IMAGE=rust:1.80-alpine", files["Dockerfile"])
                 self.assertIn("cargo build --release", files["Dockerfile"])
-                self.assertIn("USER app", files["Dockerfile"])
+                self.assertIn("USER 10001:10001", files["Dockerfile"])
 
         def test_rc12_polyglot_java_detection_and_dockerfile(self):
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -16178,7 +16377,7 @@ except ImportError:
                 files = Renderer().files(plan)
                 self.assertIn("eclipse-temurin:21-jdk-alpine", files["Dockerfile"])
                 self.assertIn("ARG JAVA_IMAGE=eclipse-temurin:21-jre-alpine", files["Dockerfile"])
-                self.assertIn("USER app", files["Dockerfile"])
+                self.assertIn("USER 10001:10001", files["Dockerfile"])
 
         def test_rc12_polyglot_dotnet_detection_and_dockerfile(self):
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -16275,7 +16474,7 @@ except ImportError:
                 self.assertIn("pip install --no-cache-dir -r backend/requirements.txt", df)
                 self.assertIn("PYTHONPATH=/app/backend:/app", df)
                 self.assertIn("FROM node:20-alpine AS frontend-builder", df)
-                self.assertIn("COPY --from=frontend-builder --chown=app:app /frontend/dist /app/frontend/dist", df)
+                self.assertIn("COPY --from=frontend-builder --chown=10001:10001 /frontend/dist /app/frontend/dist", df)
 
                 OutputManager(repo).write(files)
                 ok, rows = OfflineDeploymentAudit.evaluate(repo)
@@ -16446,6 +16645,50 @@ except ImportError:
                 self.assertIn("localhost,127.0.0.1,mlflow,mlflow:5000,app,host.docker.internal", cy)
                 self.assertNotIn("ollama/ollama:latest", cy)
                 self.assertIn("ollama/ollama:0.6.2", cy)
+
+        def test_rc19_enterprise_prod_grade_artifacts(self):
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td).resolve()
+                (repo / "requirements.txt").write_text("fastapi==0.115.0\nuvicorn==0.30.0\nmlflow==2.18.0\n")
+                (repo / "app.py").write_text("from fastapi import FastAPI\nimport mlflow\napp = FastAPI()\n")
+                target = target_for(str(repo))
+                plan = Planner().build(Settings(target, health_path="/health", replicas=2), Inspector().inspect(target))
+                r = Renderer()
+                files = r.files(plan)
+                df = files["Dockerfile"]
+                cy = files["compose.yaml"]
+                k8s = r.render_k8s(plan)
+                ci = r.render_ci(plan)
+                _, helm = r.render_helm(plan)
+
+                # 1. Layer-cached manifest copy before source copy + numeric UID + OCI label + STOPSIGNAL
+                self.assertIn("COPY requirements.txt /build/requirements.txt", df)
+                self.assertNotIn("COPY . /build", df)
+                self.assertIn("USER 10001:10001", df)
+                self.assertIn("STOPSIGNAL SIGTERM", df)
+                self.assertIn("org.opencontainers.image.managed-by", df)
+
+                # 2. Compose hardens auxiliary services and avoids RC3 / null volumes
+                self.assertNotIn("RC3", cy)
+                self.assertNotIn("mlflow-data: null", cy)
+                self.assertEqual(cy.count("no-new-privileges:true"), 2)
+                self.assertEqual(cy.count("cap_drop:"), 2)
+
+                # 3. K8s & Helm match numeric UID 10001, startupProbe, ServiceAccount, PDB
+                for doc in (k8s, helm["templates/deployment.yaml"] + helm["values.yaml"]):
+                    self.assertIn("10001", doc)
+                    self.assertIn("startupProbe:", doc)
+                    self.assertIn("automountServiceAccountToken:", doc)
+                self.assertIn("kind: ServiceAccount", k8s)
+                self.assertIn("kind: PodDisruptionBudget", k8s)
+                self.assertIn("templates/serviceaccount.yaml", helm)
+                self.assertIn("templates/pdb.yaml", helm)
+
+                # 4. Generated CI has zero dependency on auto_docker.py and scans with Trivy
+                self.assertNotIn("auto_docker.py", ci)
+                self.assertIn("actions/checkout@v6", ci)
+                self.assertIn("aquasecurity/trivy-action", ci)
+                self.assertIn("${{ github.sha }}", ci)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)

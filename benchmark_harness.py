@@ -222,7 +222,7 @@ def run_benchmarks(compare_rust: bool = False, live_docker: bool = False, repeat
                 ig = last_files["Dockerfile.dockerignore"]
 
                 non_root = any(
-                    u in df for u in ("USER app", "USER node", "USER bun", "USER nonroot", "USER $APP_UID", "nginx:alpine")
+                    u in df for u in ("USER 10001:10001", "USER 10001", "USER app", "USER node", "USER bun", "USER nonroot", "USER $APP_UID", "nginx:alpine")
                 )
                 exec_cmd = "CMD [" in df
                 loopback_only = "127.0.0.1:" in cy or not last_plan.published_ports
