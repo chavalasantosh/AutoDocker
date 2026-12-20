@@ -55,6 +55,8 @@ class BenchmarkResult:
     log_rotation: bool
     cap_drop: bool
     live_compose_ok: bool | None
+    parity_ok: bool | None = None
+    parity_notes: str = ""
 
 
 def _build_corpus() -> list[tuple[str, Callable[[Path], None]]]:
@@ -231,22 +233,70 @@ def run_benchmarks(compare_rust: bool = False, live_docker: bool = False, repeat
                 cap_drop = "cap_drop:" in cy and "no-new-privileges:true" in cy
                 checks = [non_root, exec_cmd, loopback_only, secret_ignore, log_rotation, cap_drop]
 
-                # Optional Rust CLI benchmark
+                # Optional Rust CLI benchmark + Python-vs-Rust differential parity (AD-013)
                 rs_ms: float | None = None
+                parity_ok: bool | None = None
+                parity_notes: str = ""
                 if rust_bin is not None:
                     rs_times: list[float] = []
+                    last_rs_out = ""
                     for _ in range(max(2, repeats)):
                         t0 = time.perf_counter()
                         proc = subprocess.run(
-                            [str(rust_bin), "preview", "--project", str(root)],
+                            [str(rust_bin), "plan", "--project", str(root)],
                             capture_output=True,
                             text=True,
                         )
                         t1 = time.perf_counter()
                         if proc.returncode == 0:
                             rs_times.append((t1 - t0) * 1000.0)
+                            last_rs_out = proc.stdout
                     if rs_times:
                         rs_ms = round(statistics.median(rs_times), 2)
+                        m_df_marker = "--- Generated Dockerfile Preview ---"
+                        m_cy_marker = "--- Generated Compose Preview ---"
+                        if m_df_marker in last_rs_out and m_cy_marker in last_rs_out:
+                            _, rest = last_rs_out.split(m_df_marker, 1)
+                            rs_df, rs_cy = rest.split(m_cy_marker, 1)
+                            issues: list[str] = []
+                            def _base_family(dockerfile_text: str) -> str:
+                                args_map: dict[str, str] = {}
+                                for ln in dockerfile_text.splitlines():
+                                    s = ln.strip()
+                                    if s.startswith("ARG ") and "=" in s:
+                                        k, v = s[4:].split("=", 1)
+                                        args_map[k.strip()] = v.strip().strip('"').strip("'")
+                                    elif s.startswith("FROM "):
+                                        img = s.split()[1]
+                                        if img.startswith("${") and img.endswith("}"):
+                                            img = args_map.get(img[2:-1], img)
+                                        if img.startswith("ghcr.io/astral-sh/uv:python"):
+                                            return "python"
+                                        return img.split(":")[0]
+                                return ""
+
+                            py_from = _base_family(df)
+                            rs_from = _base_family(rs_df)
+                            if py_from != rs_from:
+                                issues.append(f"base:{py_from}!={rs_from}")
+                            if not any(u in rs_df for u in ("USER 10001:10001", "USER 10001", "USER app", "USER node", "USER bun", "USER nonroot", "USER $APP_UID", "nginx:alpine")):
+                                issues.append("rs_non_root")
+                            if "CMD [" not in rs_df:
+                                issues.append("rs_exec_cmd")
+                            if "cap_drop:" not in rs_cy or "no-new-privileges:true" not in rs_cy:
+                                issues.append("rs_cap_drop")
+                            if 'max-size: "10m"' not in rs_cy:
+                                issues.append("rs_log_rotation")
+                            if last_plan.published_ports and "127.0.0.1:" not in rs_cy:
+                                issues.append("rs_loopback_port")
+                            parity_ok = len(issues) == 0
+                            parity_notes = "; ".join(issues)
+                        else:
+                            parity_ok = False
+                            parity_notes = "missing_preview_sections"
+                    else:
+                        parity_ok = False
+                        parity_notes = "rust_cli_failed"
 
                 # Optional Live Docker Compose syntax verification
                 live_ok: bool | None = None
@@ -276,6 +326,8 @@ def run_benchmarks(compare_rust: bool = False, live_docker: bool = False, repeat
                         log_rotation=log_rotation,
                         cap_drop=cap_drop,
                         live_compose_ok=live_ok,
+                        parity_ok=parity_ok,
+                        parity_notes=parity_notes,
                     )
                 )
     return results
@@ -309,6 +361,13 @@ def render_markdown(results: list[BenchmarkResult]) -> str:
     rs_vals = [r.rs_latency_ms for r in results if r.rs_latency_ms is not None]
     if rs_vals:
         lines.append(f"- **Median Rust CLI Latency**: {statistics.median(rs_vals):.2f} ms")
+    parity_vals = [r for r in results if r.parity_ok is not None]
+    if parity_vals:
+        parity_pass = sum(1 for r in parity_vals if r.parity_ok)
+        lines.append(f"- **Python-vs-Rust Differential Parity**: {parity_pass}/{len(parity_vals)} PASS")
+        for r in parity_vals:
+            if not r.parity_ok:
+                lines.append(f"  - Parity mismatch `{r.archetype}`: {r.parity_notes}")
     return "\n".join(lines) + "\n"
 
 
@@ -337,7 +396,7 @@ def main() -> int:
                 writer.writerow(asdict(r))
         print(f"Exported benchmark_report.md, benchmark_results.json, benchmark_results.csv to {args.out_dir}")
 
-    all_ok = all(r.deterministic and r.offline_audit_ok for r in results)
+    all_ok = all(r.deterministic and r.offline_audit_ok and (r.parity_ok is not False) for r in results)
     return 0 if all_ok else 1
 
 

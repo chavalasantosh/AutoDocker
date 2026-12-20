@@ -2673,20 +2673,54 @@ impl Planner {
             }
         };
 
-        let published_ports = if let Some(p) = port {
-            let mut ports = Vec::new();
-            let base_host = if p < 1024 { 8080 } else { p };
-            for i in 0..settings.replicas {
-                ports.push(PublishedPort {
+        let mut used_ports: HashSet<u16> = HashSet::new();
+        let mut allocate_host_port = |preferred: u16, count: usize| -> u16 {
+            let start = if preferred < 1024 { 8080 } else { preferred };
+            let mut candidate = start;
+            loop {
+                let block_ok = (0..count).all(|offset| {
+                    u16::try_from(offset)
+                        .ok()
+                        .and_then(|off| candidate.checked_add(off))
+                        .map_or(false, |p| !used_ports.contains(&p) && PortAudit::is_port_available(p))
+                });
+                if block_ok {
+                    for offset in 0..count {
+                        if let Some(p) = u16::try_from(offset).ok().and_then(|off| candidate.checked_add(off)) {
+                            used_ports.insert(p);
+                        }
+                    }
+                    return candidate;
+                }
+                if candidate == 65535 {
+                    return start;
+                }
+                candidate += 1;
+            }
+        };
+
+        let mut published_ports = Vec::new();
+        if let Some(p) = port {
+            let rep_count = settings.replicas.max(1);
+            let base_host = allocate_host_port(p, rep_count);
+            for i in 0..rep_count {
+                published_ports.push(PublishedPort {
                     service: "app".to_string(),
                     container: p,
                     host: base_host.saturating_add(i as u16),
                 });
             }
-            ports
-        } else {
-            Vec::new()
-        };
+        }
+        for (svc_name, container_port) in &[("mlflow", 5000u16), ("ollama", 11434u16)] {
+            if services.iter().any(|s| s == svc_name) {
+                let host_port = allocate_host_port(*container_port, 1);
+                published_ports.push(PublishedPort {
+                    service: (*svc_name).to_string(),
+                    container: *container_port,
+                    host: host_port,
+                });
+            }
+        }
 
         let mut inferred_packages = Vec::new();
         if inspection.dependency.is_none() {
@@ -3192,9 +3226,10 @@ impl Renderer {
             out.push_str("    tty: true\n");
         }
 
-        if !plan.published_ports.is_empty() {
+        let app_ports: Vec<&PublishedPort> = plan.published_ports.iter().filter(|p| p.service == "app").collect();
+        if !app_ports.is_empty() {
             out.push_str("    ports:\n");
-            for p in &plan.published_ports {
+            for p in app_ports {
                 out.push_str(&format!("      - \"127.0.0.1:{}:{}\"\n", p.host, p.container));
             }
         }
@@ -3277,7 +3312,12 @@ impl Renderer {
         }
 
         if plan.services.contains(&"mlflow".to_string()) {
-            let mlflow_host_port = if plan.port == Some(5000) { 5001 } else { 5000 };
+            let mlflow_host_port = plan
+                .published_ports
+                .iter()
+                .find(|p| p.service == "mlflow")
+                .map(|p| p.host)
+                .unwrap_or_else(|| if plan.port == Some(5000) { 5001 } else { 5000 });
             out.push_str("  mlflow:\n");
             out.push_str("    image: ghcr.io/mlflow/mlflow:v3.7.0\n");
             out.push_str("    restart: unless-stopped\n");
@@ -3291,11 +3331,17 @@ impl Renderer {
         }
 
         if plan.services.contains(&"ollama".to_string()) {
+            let ollama_host_port = plan
+                .published_ports
+                .iter()
+                .find(|p| p.service == "ollama")
+                .map(|p| p.host)
+                .unwrap_or(11434);
             out.push_str("  ollama:\n");
             out.push_str("    image: ollama/ollama:0.6.2\n");
             out.push_str("    restart: unless-stopped\n");
             out.push_str("    security_opt:\n      - \"no-new-privileges:true\"\n    cap_drop:\n      - \"ALL\"\n    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n        max-file: \"3\"\n");
-            out.push_str("    ports:\n      - \"127.0.0.1:11434:11434\"\n");
+            out.push_str(&format!("    ports:\n      - \"127.0.0.1:{}:11434\"\n", ollama_host_port));
             out.push_str("    volumes:\n      - ollama-data:/root/.ollama\n");
             if plan.gpu {
                 out.push_str("    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: \"nvidia\"\n              count: 1\n              capabilities: [\"gpu\"]\n");
@@ -7421,6 +7467,34 @@ pub fn run_self_test() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_135_dynamic_port_allocation_avoids_conflicts() {
+        let dir = make_test_dir("t135_dyn_ports");
+        fs::write(dir.join("requirements.txt"), "flask==3.0.0\nmlflow==2.18.0\n").unwrap();
+        fs::write(dir.join("app.py"), "from flask import Flask\napp = Flask(__name__)\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let mut settings = Settings::new(target);
+        settings.mode = Mode::Llmops;
+        settings.port = Some(5000);
+        settings.replicas = 2;
+
+        // Occupy 11434 if available to verify Ollama dynamic fallback
+        let occupied_ollama = TcpListener::bind(("127.0.0.1", 11434)).ok();
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        let mlflow_port = plan.published_ports.iter().find(|p| p.service == "mlflow").map(|p| p.host).unwrap();
+        let ollama_port = plan.published_ports.iter().find(|p| p.service == "ollama").map(|p| p.host).unwrap();
+        let app_ports: Vec<u16> = plan.published_ports.iter().filter(|p| p.service == "app").map(|p| p.host).collect();
+        assert_eq!(app_ports.len(), 2);
+        assert!(!app_ports.contains(&mlflow_port), "mlflow port {} collided with app {:?}", mlflow_port, app_ports);
+        if occupied_ollama.is_some() {
+            assert_ne!(ollama_port, 11434, "ollama port should avoid occupied 11434");
+        }
+        let cy = Renderer::compose(&plan);
+        assert!(cy.contains(&format!("127.0.0.1:{}:11434", ollama_port)), "cy:\n{}", cy);
+        assert!(cy.contains(&format!("127.0.0.1:{}:5000", mlflow_port)), "cy:\n{}", cy);
+        drop(occupied_ollama);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------------------
     // Execute all 118 regression tests
     // ------------------------------------------------------------------------
@@ -7573,6 +7647,7 @@ pub fn run_self_test() {
     run_test!(test_132_helm_chart_generation);
     run_test!(test_133_audit_hardening_json_escape_mlflow_and_ollama);
     run_test!(test_134_enterprise_prod_grade_artifacts);
+    run_test!(test_135_dynamic_port_allocation_avoids_conflicts);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);
