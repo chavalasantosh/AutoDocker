@@ -75,29 +75,6 @@ impl JsonLogFormatter {
         out
     }
 
-    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
-        let app_needs_gpu = plan.gpu
-            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
-        let ollama_present = plan.services.iter().any(|s| s == "ollama");
-        if !app_needs_gpu && !ollama_present {
-            return None;
-        }
-        let mut out = format!(
-            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
-            VERSION
-        );
-        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
-        if app_needs_gpu {
-            out.push_str("  app:\n");
-            out.push_str(gpu_block);
-        }
-        if ollama_present {
-            out.push_str("  ollama:\n");
-            out.push_str(gpu_block);
-        }
-        Some(out)
-    }
-
     pub fn format_record(severity: &str, component: &str, event: &str, details: Option<&str>) -> String {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let safe_sev = Self::escape_json_str(severity);
@@ -3228,29 +3205,6 @@ impl Renderer {
         out
     }
 
-    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
-        let app_needs_gpu = plan.gpu
-            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
-        let ollama_present = plan.services.iter().any(|s| s == "ollama");
-        if !app_needs_gpu && !ollama_present {
-            return None;
-        }
-        let mut out = format!(
-            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
-            VERSION
-        );
-        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
-        if app_needs_gpu {
-            out.push_str("  app:\n");
-            out.push_str(gpu_block);
-        }
-        if ollama_present {
-            out.push_str("  ollama:\n");
-            out.push_str(gpu_block);
-        }
-        Some(out)
-    }
-
     pub fn compose(plan: &Plan) -> String {
         let mut out = String::new();
         out.push_str(&format!("# Auto Docker v{} compose stack\n", VERSION));
@@ -5389,29 +5343,6 @@ impl SmartPresenter {
         out
     }
 
-    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
-        let app_needs_gpu = plan.gpu
-            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
-        let ollama_present = plan.services.iter().any(|s| s == "ollama");
-        if !app_needs_gpu && !ollama_present {
-            return None;
-        }
-        let mut out = format!(
-            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
-            VERSION
-        );
-        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
-        if app_needs_gpu {
-            out.push_str("  app:\n");
-            out.push_str(gpu_block);
-        }
-        if ollama_present {
-            out.push_str("  ollama:\n");
-            out.push_str(gpu_block);
-        }
-        Some(out)
-    }
-
     pub fn format_guide(step: usize) -> String {
         let mut out = String::new();
         out.push_str("--------------------------------------------------------------------------------\n");
@@ -5441,29 +5372,6 @@ impl SmartPresenter {
         out
     }
 
-    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
-        let app_needs_gpu = plan.gpu
-            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
-        let ollama_present = plan.services.iter().any(|s| s == "ollama");
-        if !app_needs_gpu && !ollama_present {
-            return None;
-        }
-        let mut out = format!(
-            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
-            VERSION
-        );
-        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
-        if app_needs_gpu {
-            out.push_str("  app:\n");
-            out.push_str(gpu_block);
-        }
-        if ollama_present {
-            out.push_str("  ollama:\n");
-            out.push_str(gpu_block);
-        }
-        Some(out)
-    }
-
     pub fn format_understand(profile: &SmartProjectProfile) -> String {
         let mut out = String::new();
         out.push_str("\nSMART Project Understanding:\n");
@@ -5491,29 +5399,6 @@ impl SmartPresenter {
         out
     }
 
-    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
-        let app_needs_gpu = plan.gpu
-            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
-        let ollama_present = plan.services.iter().any(|s| s == "ollama");
-        if !app_needs_gpu && !ollama_present {
-            return None;
-        }
-        let mut out = format!(
-            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
-            VERSION
-        );
-        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
-        if app_needs_gpu {
-            out.push_str("  app:\n");
-            out.push_str(gpu_block);
-        }
-        if ollama_present {
-            out.push_str("  ollama:\n");
-            out.push_str(gpu_block);
-        }
-        Some(out)
-    }
-
     pub fn format_review(profile: &SmartProjectProfile, plan: Option<&Plan>) -> String {
         let mut out = String::new();
         out.push_str("\nSMART Preflight Deployment Review:\n");
@@ -5527,29 +5412,6 @@ impl SmartPresenter {
         }
         out.push_str("--------------------------------------------------------------------------------\n");
         out
-    }
-
-    pub fn gpu_overlay(plan: &Plan) -> Option<String> {
-        let app_needs_gpu = plan.gpu
-            || plan.inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
-        let ollama_present = plan.services.iter().any(|s| s == "ollama");
-        if !app_needs_gpu && !ollama_present {
-            return None;
-        }
-        let mut out = format!(
-            "# Auto Docker v{} NVIDIA GPU overlay (use with: docker compose -f .opsforge/compose.yaml -f .opsforge/compose.gpu.yaml up)\nservices:\n",
-            VERSION
-        );
-        let gpu_block = "    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [\"gpu\"]\n";
-        if app_needs_gpu {
-            out.push_str("  app:\n");
-            out.push_str(gpu_block);
-        }
-        if ollama_present {
-            out.push_str("  ollama:\n");
-            out.push_str(gpu_block);
-        }
-        Some(out)
     }
 }
 
