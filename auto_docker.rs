@@ -2357,6 +2357,18 @@ impl OfflineDeploymentAudit {
 
         (problems.is_empty(), problems)
     }
+
+    pub fn print_report(root: &Path) -> bool {
+        let (ok, problems) = Self::evaluate(root);
+        println!("\nAuto Docker offline deployment audit (no container engine required)");
+        if ok {
+            println!("  PASS: Generated .opsforge/ artifacts and security controls intact");
+        }
+        for line in problems {
+            println!("  FAIL: {}", line);
+        }
+        ok
+    }
 }
 
 
@@ -2734,7 +2746,13 @@ impl Planner {
                 });
             }
         }
-        for (svc_name, container_port) in &[("mlflow", 5000u16), ("ollama", 11434u16)] {
+        for (svc_name, container_port) in &[
+            ("mlflow", 5000u16),
+            ("ollama", 11434u16),
+            ("postgres", 5432u16),
+            ("prometheus", 9090u16),
+            ("grafana", 3000u16),
+        ] {
             if services.iter().any(|s| s == svc_name) {
                 let host_port = allocate_host_port(*container_port, 1);
                 published_ports.push(PublishedPort {
@@ -2850,6 +2868,9 @@ impl Renderer {
         map.insert("INSTRUCTIONS.txt".to_string(), Self::instructions(plan));
         map.insert("k8s-deployment.yaml".to_string(), Self::k8s(plan));
         map.insert("github-ci.yml".to_string(), Self::ci(plan));
+        if plan.services.contains(&"prometheus".to_string()) {
+            map.insert("prometheus.yml".to_string(), Self::prometheus_yml(plan));
+        }
         if let Some(gpu_yaml) = Self::gpu_overlay(plan) {
             map.insert("compose.gpu.yaml".to_string(), gpu_yaml);
         }
@@ -3411,6 +3432,12 @@ impl Renderer {
         }
 
         if plan.services.contains(&"postgres".to_string()) {
+            let pg_host_port = plan
+                .published_ports
+                .iter()
+                .find(|p| p.service == "postgres")
+                .map(|p| p.host)
+                .unwrap_or(5432);
             out.push_str("  postgres:\n");
             out.push_str("    image: postgres:16-alpine\n");
             out.push_str("    restart: unless-stopped\n");
@@ -3419,11 +3446,50 @@ impl Renderer {
             out.push_str("      - POSTGRES_DB=app\n");
             out.push_str("      - POSTGRES_USER=app\n");
             out.push_str("      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}\n");
-            out.push_str("    ports:\n      - \"127.0.0.1:5432:5432\"\n");
+            out.push_str(&format!("    ports:\n      - \"127.0.0.1:{}:5432\"\n", pg_host_port));
             out.push_str("    volumes:\n      - postgres-data:/var/lib/postgresql/data\n");
             out.push_str("    healthcheck:\n");
             out.push_str("      test: [\"CMD-SHELL\", \"pg_isready -U app -d app || exit 1\"]\n");
             out.push_str("      interval: 5s\n      timeout: 3s\n      retries: 10\n      start_period: 10s\n");
+        }
+
+        if plan.services.contains(&"prometheus".to_string()) {
+            let prom_host_port = plan
+                .published_ports
+                .iter()
+                .find(|p| p.service == "prometheus")
+                .map(|p| p.host)
+                .unwrap_or(9090);
+            out.push_str("  prometheus:\n");
+            out.push_str("    image: prom/prometheus:v2.55.1\n");
+            out.push_str("    restart: unless-stopped\n");
+            out.push_str("    security_opt:\n      - \"no-new-privileges:true\"\n    cap_drop:\n      - \"ALL\"\n    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n        max-file: \"3\"\n");
+            out.push_str(&format!("    ports:\n      - \"127.0.0.1:{}:9090\"\n", prom_host_port));
+            out.push_str("    volumes:\n      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro\n      - prometheus-data:/prometheus\n");
+            out.push_str("    healthcheck:\n");
+            out.push_str("      test: [\"CMD\", \"wget\", \"-q\", \"-O\", \"/dev/null\", \"http://127.0.0.1:9090/-/ready\"]\n");
+            out.push_str("      interval: 15s\n      timeout: 5s\n      retries: 5\n");
+        }
+
+        if plan.services.contains(&"grafana".to_string()) {
+            let graf_host_port = plan
+                .published_ports
+                .iter()
+                .find(|p| p.service == "grafana")
+                .map(|p| p.host)
+                .unwrap_or(3000);
+            out.push_str("  grafana:\n");
+            out.push_str("    image: grafana/grafana:11.3.1\n");
+            out.push_str("    restart: unless-stopped\n");
+            out.push_str("    security_opt:\n      - \"no-new-privileges:true\"\n    cap_drop:\n      - \"ALL\"\n    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n        max-file: \"3\"\n");
+            out.push_str("    environment:\n");
+            out.push_str("      - GF_SECURITY_ADMIN_USER=admin\n");
+            out.push_str("      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-changeme}\n");
+            out.push_str(&format!("    ports:\n      - \"127.0.0.1:{}:3000\"\n", graf_host_port));
+            out.push_str("    volumes:\n      - grafana-data:/var/lib/grafana\n");
+            out.push_str("    healthcheck:\n");
+            out.push_str("      test: [\"CMD\", \"wget\", \"-q\", \"-O\", \"/dev/null\", \"http://127.0.0.1:3000/api/health\"]\n");
+            out.push_str("      interval: 15s\n      timeout: 5s\n      retries: 5\n");
         }
 
         if !plan.services.is_empty() {
@@ -3440,8 +3506,29 @@ impl Renderer {
             if plan.services.contains(&"postgres".to_string()) {
                 out.push_str("  postgres-data:\n");
             }
+            if plan.services.contains(&"prometheus".to_string()) {
+                out.push_str("  prometheus-data:\n");
+            }
+            if plan.services.contains(&"grafana".to_string()) {
+                out.push_str("  grafana-data:\n");
+            }
         }
 
+        out
+    }
+
+    pub fn prometheus_yml(plan: &Plan) -> String {
+        let mut out = String::from(
+            "global:\n  scrape_interval: 15s\n  evaluation_interval: 15s\n\nscrape_configs:\n  - job_name: \"prometheus\"\n    static_configs:\n      - targets: [\"localhost:9090\"]\n",
+        );
+        if plan.execution_kind == ExecutionKind::Web {
+            if let Some(p) = plan.port {
+                out.push_str(&format!(
+                    "  - job_name: \"app\"\n    metrics_path: \"/metrics\"\n    static_configs:\n      - targets: [\"app:{}\"]\n",
+                    p
+                ));
+            }
+        }
         out
     }
 
@@ -5631,7 +5718,48 @@ impl Console {
                     print_service_mesh(p);
                 }
                 self.smart_profile = Some(profile);
-                self.smart_plan = plan;
+                self.smart_plan = plan.clone();
+
+                println!("\nSMART Actions: [1] Build & Run  [2] Generate All Files  [3] Target Admit  [0] Back");
+                print!("auto-docker [smart]> ");
+                let _ = io::stdout().flush();
+                let mut choice = String::new();
+                if let Ok(n) = io::stdin().read_line(&mut choice) {
+                    if n == 0 {
+                        return;
+                    }
+                    match choice.trim() {
+                        "1" => {
+                            if let Some(ref p) = plan {
+                                let om = OutputManager::new(&root);
+                                let _ = om.write_all_for_plan(p);
+                                println!("Generated all artifacts in: {}", om.folder().display());
+                                if DockerHostProbe::probe().cli_installed {
+                                    let _ = DockerAdapter::compose_up(&root, ".opsforge/compose.yaml", true);
+                                    println!("Containers started.");
+                                } else {
+                                    println!("Docker CLI missing; generated offline bundle. Run: docker compose -f .opsforge/compose.yaml up -d --build");
+                                }
+                            }
+                        }
+                        "2" => {
+                            if let Some(ref p) = plan {
+                                let om = OutputManager::new(&root);
+                                if om.write_all_for_plan(p).is_ok() {
+                                    println!("Generated all Docker, Kubernetes, Helm & CI artifacts in: {}", om.folder().display());
+                                    OfflineDeploymentAudit::print_report(&root);
+                                }
+                            }
+                        }
+                        "3" => {
+                            if let Some(ref p) = plan {
+                                let rep = TargetAdmission::evaluate(p, &root, true);
+                                println!("Target Admission: {} | Launch: {}", rep.verdict, rep.launch_command);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             Err(e) => {
                 println!("SMART Analysis Error: {}", e);
@@ -5640,21 +5768,81 @@ impl Console {
     }
 
     fn run_autopilot(&mut self) {
-        println!("\nAuto-Pilot Guided Quick-Start Wizard:");
-        println!("--------------------------------------------------------------------------------");
-        for step in 1..=4 {
-            print!("{}", SmartPresenter::format_guide(step));
+        let root = self.settings.as_ref().map(|s| s.target.root.clone()).unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let mut s = self.settings.clone().unwrap_or_else(|| Settings::new(target_for_path(&root).unwrap_or(Target { root: root.clone(), pinned: None })));
+        let ins = match Inspector::inspect(&s.target, s.explicit_entry.as_deref()) {
+            Ok(i) => i,
+            Err(e) => {
+                println!("Auto-Pilot detection failed: {}", e);
+                return;
+            }
+        };
+        println!("\n================================================================================");
+        println!("AUTO DOCKER — Auto-Pilot Wizard [Step 1 of 3: Detection]");
+        println!("  Target     : {}", s.target.root.display());
+        println!("  Entrypoint : {} (lang: {:?})", ins.entry.rel_path, ins.language);
+        println!("================================================================================");
+        println!("\n[Step 2 of 3: Configuration]");
+        println!("  Mode: {} | GPU: {} | Replicas: {}", s.mode.as_str(), s.gpu, s.replicas);
+        println!("  Type 'gpu' to toggle GPU, 'mlops'/'llmops'/'base' for mode, or [ENTER] to continue:");
+        print!("auto-docker [wizard]> ");
+        let _ = io::stdout().flush();
+        let mut buf = String::new();
+        if let Ok(n) = io::stdin().read_line(&mut buf) {
+            if n == 0 {
+                return;
+            }
+            match buf.trim().to_lowercase().as_str() {
+                "gpu" => s.gpu = !s.gpu,
+                "mlops" => s.mode = Mode::Mlops,
+                "llmops" => s.mode = Mode::Llmops,
+                "base" => s.mode = Mode::Base,
+                _ => {}
+            }
+        }
+        self.settings = Some(s.clone());
+        if let Ok(plan) = Planner::build(&s, ins) {
+            println!("\n[Step 3 of 3: Safe Deploy]");
+            println!("  Commands   : {}", plan.command.join(" "));
+            println!("  Resources  : cpus={}, memory={}", plan.cpus.as_deref().unwrap_or("0.5"), plan.memory.as_deref().unwrap_or("512M"));
+            println!("  [1] Deploy & Run  [2] Generate All Files  [0] Cancel");
+            print!("auto-docker [wizard]> ");
+            let _ = io::stdout().flush();
+            let mut act = String::new();
+            if let Ok(n) = io::stdin().read_line(&mut act) {
+                if n > 0 && (act.trim() == "1" || act.trim() == "2") {
+                    let om = OutputManager::new(&root);
+                    if om.write_all_for_plan(&plan).is_ok() {
+                        println!("Generated all Docker, Kubernetes, Helm & CI artifacts in: {}", om.folder().display());
+                        if act.trim() == "1" && DockerHostProbe::probe().cli_installed {
+                            let _ = DockerAdapter::compose_up(&root, ".opsforge/compose.yaml", true);
+                        }
+                    }
+                }
+            }
         }
     }
 
     fn run_open_project(&mut self) {
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        println!("\nCurrent directory is: {}", cwd.display());
-        match target_for_path(&cwd) {
+        println!("\nCurrent directory: {}", cwd.display());
+        print!("Enter project path or [ENTER] for current directory: ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        let chosen = if let Ok(n) = io::stdin().read_line(&mut line) {
+            if n > 0 && !line.trim().is_empty() {
+                PathBuf::from(line.trim())
+            } else {
+                cwd.clone()
+            }
+        } else {
+            cwd.clone()
+        };
+        match target_for(&chosen.display().to_string()) {
             Ok(target) => {
+                RecentProjectsStore::add(&target.root);
+                println!("Successfully opened project: {}", target.root.display());
                 self.settings = Some(Settings::new(target));
-                RecentProjectsStore::add(&cwd);
-                println!("Successfully opened project: {}", cwd.display());
             }
             Err(e) => println!("Error opening project: {}", e),
         }
@@ -5663,14 +5851,33 @@ impl Console {
     fn run_browser(&mut self) {
         let root = self.settings.as_ref().map(|s| s.target.root.clone()).unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         println!("\nProject File Browser for: {}", root.display());
+        let mut py_files = Vec::new();
         if let Ok(entries) = fs::read_dir(&root) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
                 if p.is_dir() {
                     println!("  [DIR]  {}/", name);
                 } else if name.ends_with(".py") {
-                    println!("  [PY]   {}", name);
+                    py_files.push(name.clone());
+                    println!("  [{}]   {}", py_files.len(), name);
+                }
+            }
+        }
+        if !py_files.is_empty() {
+            print!("Pick entrypoint number [1-{}] or [ENTER] to skip: ", py_files.len());
+            let _ = io::stdout().flush();
+            let mut pick = String::new();
+            if let Ok(n) = io::stdin().read_line(&mut pick) {
+                if n > 0 {
+                    if let Ok(idx) = pick.trim().parse::<usize>() {
+                        if idx >= 1 && idx <= py_files.len() {
+                            if let Some(ref mut s) = self.settings {
+                                s.explicit_entry = Some(py_files[idx - 1].clone());
+                                println!("Pinned entrypoint: {}", py_files[idx - 1]);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -5972,7 +6179,8 @@ pub fn print_usage() {
 
 pub fn run_cli(args: &[String]) -> Result<(), OpsError> {
     const KNOWN_ACTIONS: &[&str] = &[
-        "smart", "doctor", "self-test", "plan", "generate", "build", "up", "down",
+        "smart", "doctor", "self-test", "plan", "preview", "inspect", "preflight",
+        "ports", "audit", "generate", "build", "up", "down", "ps", "logs",
         "clean", "verify", "helm", "k8s", "ci", "admit",
     ];
     let mut command: Option<String> = None;
@@ -6099,11 +6307,66 @@ pub fn run_cli(args: &[String]) -> Result<(), OpsError> {
             run_self_test();
             Ok(())
         }
-        "plan" | "generate" | "build" | "up" | "down" | "clean" | "verify" => {
+        "plan" | "preview" | "inspect" | "preflight" | "ports" | "audit" | "generate" | "build" | "up" | "down" | "ps" | "logs" | "clean" | "verify" => {
             let mut console = Console::new(Some(settings));
             match cmd.as_str() {
-                "plan" => console.run_preview(),
+                "plan" | "preview" => console.run_preview(),
+                "inspect" => {
+                    let s = console.settings.as_ref().unwrap();
+                    let ins = Inspector::inspect(&s.target, s.explicit_entry.as_deref())?;
+                    let plan = Planner::build(s, ins)?;
+                    println!("Project    : {}", plan.inspection.root.display());
+                    println!("Entrypoint : {}", plan.inspection.entry.rel_path);
+                    println!("Language   : {:?}", plan.inspection.language);
+                    println!("Mode       : {}", plan.mode.as_str());
+                    println!("Execution  : {}", plan.execution_kind.as_str());
+                    println!("Command    : {}", plan.command.join(" "));
+                    println!("Limits     : cpus={}, memory={}", plan.cpus.as_deref().unwrap_or("0.5"), plan.memory.as_deref().unwrap_or("512M"));
+                }
+                "preflight" => {
+                    let s = console.settings.as_ref().unwrap();
+                    let ins = Inspector::inspect(&s.target, s.explicit_entry.as_deref())?;
+                    let dep_rep = DependencyAudit::report(&ins);
+                    println!("Auto Docker dependency preflight (static, read-only)");
+                    println!("  Declared packages : {}", if dep_rep.declared.is_empty() { "(none)".to_string() } else { dep_rep.declared.join(", ") });
+                    println!("  Required packages : {}", if dep_rep.required_candidates.is_empty() { "(none)".to_string() } else { dep_rep.required_candidates.join(", ") });
+                    println!("  Optional packages : {}", if dep_rep.optional_candidates.is_empty() { "(none)".to_string() } else { dep_rep.optional_candidates.join(", ") });
+                    let plan = Planner::build(s, ins)?;
+                    let audits = PortAudit::audit_published_ports(&plan.published_ports);
+                    PortAudit::print_report(&audits);
+                }
+                "ports" => {
+                    let s = console.settings.as_ref().unwrap();
+                    let ins = Inspector::inspect(&s.target, s.explicit_entry.as_deref())?;
+                    let plan = Planner::build(s, ins)?;
+                    let audits = PortAudit::audit_published_ports(&plan.published_ports);
+                    PortAudit::print_report(&audits);
+                }
+                "audit" => {
+                    let s = console.settings.as_ref().unwrap();
+                    if !OfflineDeploymentAudit::print_report(&s.target.root) {
+                        return Err(OpsError::General("Offline deployment audit failed".to_string()));
+                    }
+                }
                 "generate" => console.run_generate(),
+                "ps" => {
+                    let comp = if cwd.join(".opsforge/compose.yaml").is_file() { ".opsforge/compose.yaml" } else { "docker-compose.yml" };
+                    let out = Command::new("docker")
+                        .current_dir(&cwd)
+                        .args(["compose", "-f", comp, "ps"])
+                        .output()
+                        .map_err(|e| OpsError::General(format!("Failed to run docker compose ps: {}", e)))?;
+                    println!("{}", String::from_utf8_lossy(&out.stdout));
+                }
+                "logs" => {
+                    let comp = if cwd.join(".opsforge/compose.yaml").is_file() { ".opsforge/compose.yaml" } else { "docker-compose.yml" };
+                    let out = Command::new("docker")
+                        .current_dir(&cwd)
+                        .args(["compose", "-f", comp, "logs", "--tail", "100", "--no-color"])
+                        .output()
+                        .map_err(|e| OpsError::General(format!("Failed to run docker compose logs: {}", e)))?;
+                    println!("{}", String::from_utf8_lossy(&out.stdout));
+                }
                 "build" => {
                     let df = if cwd.join(".opsforge/Dockerfile").is_file() { ".opsforge/Dockerfile" } else { "Dockerfile" };
                     let _ = DockerAdapter::build(&cwd, "auto-docker-app:latest", df)?;
@@ -7809,6 +8072,36 @@ pub fn run_self_test() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_138_prometheus_grafana_and_offline_audit() {
+        let dir = make_test_dir("t138_obs_audit");
+        fs::write(dir.join("requirements.txt"), "fastapi==0.115.0\nuvicorn==0.30.0\n").unwrap();
+        fs::write(dir.join("app.py"), "from fastapi import FastAPI\napp = FastAPI()\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let mut settings = Settings::new(target);
+        settings.services_override = Some(vec!["prometheus".to_string(), "grafana".to_string()]);
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        let files = Renderer::files(&plan);
+        assert!(files.contains_key("prometheus.yml"));
+        assert!(files["compose.yaml"].contains("prom/prometheus:v2.55.1"));
+        assert!(files["compose.yaml"].contains("grafana/grafana:11.3.1"));
+        let om = OutputManager::new(&dir);
+        let _ = om.write_all_for_plan(&plan).unwrap();
+        let (ok, _) = OfflineDeploymentAudit::evaluate(&dir);
+        assert!(ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_139_cli_inspect_preview_audit_preflight_ports() {
+        let dir = make_test_dir("t139_cli");
+        fs::write(dir.join("requirements.txt"), "fastapi==0.115.0\nuvicorn==0.30.0\n").unwrap();
+        fs::write(dir.join("app.py"), "from fastapi import FastAPI\napp = FastAPI()\n").unwrap();
+        for sub in &["inspect", "preview", "preflight", "ports", "generate", "audit"] {
+            let args = vec![(*sub).to_string(), "--project".to_string(), dir.display().to_string()];
+            assert!(run_cli(&args).is_ok(), "subcommand {} failed", sub);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------------------
     // Execute all 118 regression tests
     // ------------------------------------------------------------------------
@@ -7964,6 +8257,8 @@ pub fn run_self_test() {
     run_test!(test_135_dynamic_port_allocation_avoids_conflicts);
     run_test!(test_136_portable_gpu_overlay_and_target_admission);
     run_test!(test_137_single_run_all_artifacts_min_resources_and_flexible_cli);
+    run_test!(test_138_prometheus_grafana_and_offline_audit);
+    run_test!(test_139_cli_inspect_preview_audit_preflight_ports);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);
