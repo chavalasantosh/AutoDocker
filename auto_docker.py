@@ -177,6 +177,7 @@ class Settings:
     replicas: int = 1
     cpus: str | None = None
     memory: str | None = None
+    local_tune: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -205,6 +206,7 @@ class Plan:
     replicas: int = 1
     cpus: str | None = None
     memory: str | None = None
+    local_tune: bool = False
     resource_budget: ResourceBudget | None = None
 
 
@@ -2808,6 +2810,73 @@ class AcceleratorPolicy:
         return res_status
 
 
+class HostSystemProbe:
+    """Probes local host CPU, RAM, disk, and GPU for local-machine deployment tuning."""
+
+    @staticmethod
+    def _total_ram_gib() -> float:
+        try:
+            if os.name == "nt":
+                import ctypes
+
+                class _MemStat(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+
+                stat = _MemStat()
+                stat.dwLength = ctypes.sizeof(_MemStat)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                    return round(stat.ullTotalPhys / (1024 ** 3), 2)
+            elif Path("/proc/meminfo").is_file():
+                for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("MemTotal:"):
+                        kb = int(line.split()[1])
+                        return round(kb / (1024 ** 2), 2)
+            elif sys.platform == "darwin":
+                out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
+                return round(int(out) / (1024 ** 3), 2)
+        except Exception:
+            pass
+        return 4.0
+
+    @classmethod
+    def probe(cls, root: Path | None = None) -> dict[str, Any]:
+        cpus = os.cpu_count() or 2
+        ram_gib = cls._total_ram_gib()
+        disk_gib = 0.0
+        try:
+            disk_gib = round(shutil.disk_usage(root or Path.cwd()).free / (1024 ** 3), 2)
+        except OSError:
+            pass
+        acc = AcceleratorPolicy.probe()
+        return {
+            "cpu_count": cpus,
+            "ram_gib": ram_gib,
+            "disk_free_gib": disk_gib,
+            "gpu_usable": acc.gpu_usable_in_docker,
+        }
+
+    @classmethod
+    def recommended_limits(cls, root: Path | None = None, is_ml: bool = False) -> tuple[str, str]:
+        info = cls.probe(root)
+        target_cpus = min(4.0 if is_ml else 2.0, max(0.5, round(info["cpu_count"] * 0.5, 1)))
+        cpu_str = f"{target_cpus:g}"
+        max_mem_mb = 4096 if is_ml else 2048
+        min_mem_mb = 1024 if is_ml else 512
+        mem_mb = min(max_mem_mb, max(min_mem_mb, int(info["ram_gib"] * 256)))
+        mem_str = f"{mem_mb}M" if mem_mb < 1024 else f"{round(mem_mb / 1024, 1):g}G"
+        return cpu_str, mem_str
+
+
 # ---------- Workload planning ----------
 
 SYSTEM_LIBS_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
@@ -3205,7 +3274,25 @@ class Planner:
         if not persistent_dirs:
             auto_dirs = [d for d in ("artifacts", "models", "runs", "checkpoints", "data", "datasets", "registry", "storage", "uploads", "outputs", "output", "logs", "weights", "db", "database") if (inspection.root / d).is_dir()]
             persistent_dirs = tuple(auto_dirs)
-        return Plan(inspection, mode, port, settings.gpu, command, services, tuple(warnings), tuple(ports), inferred_packages, kind, path, image, tuple(sorted(settings.service_images)), persistent_dirs=persistent_dirs, replicas=settings.replicas, cpus=settings.cpus, memory=settings.memory, resource_budget=resource_budget)
+        is_ml_workload = bool(
+            settings.gpu
+            or "ollama" in services
+            or "mlflow" in services
+            or any(pkg in inspection.entry.required_imports for pkg in ("torch", "tensorflow", "jax"))
+        )
+        eff_cpus = settings.cpus
+        eff_memory = settings.memory
+        if eff_cpus is None and eff_memory is None:
+            if getattr(settings, "local_tune", False):
+                eff_cpus, eff_memory = HostSystemProbe.recommended_limits(inspection.root, is_ml=is_ml_workload)
+            else:
+                eff_cpus = "1.0" if is_ml_workload else "0.5"
+                eff_memory = "1G" if is_ml_workload else "512M"
+                warnings.append(
+                    f"Portable bare-minimum resources applied (cpus={eff_cpus}, memory={eff_memory}). "
+                    "Increase or decrease in .opsforge/compose.yaml (deploy.resources), .opsforge/k8s-deployment.yaml, or .opsforge/helm/*/values.yaml."
+                )
+        return Plan(inspection, mode, port, settings.gpu, command, services, tuple(warnings), tuple(ports), inferred_packages, kind, path, image, tuple(sorted(settings.service_images)), persistent_dirs=persistent_dirs, replicas=settings.replicas, cpus=eff_cpus, memory=eff_memory, resource_budget=resource_budget)
 
 
 # ---------- Deterministic YAML and Dockerfile generation ----------
@@ -3985,10 +4072,20 @@ auto_docker_*.py
             notes += "\nExplicitly approved inferred Python packages (unpinned): " + ", ".join(plan.inferred_packages) + "\n"
         if plan.warnings:
             notes += "\nWarnings:\n" + "".join(f"- {w}\n" for w in plan.warnings)
+        slug = re.sub(r"[^a-z0-9-]", "-", plan.inspection.root.name.lower()).strip("-")[:24] or "app"
+        notes += (
+            "\nResource Tuning Guide (Where to Increase or Decrease):\n"
+            f"- Current Baseline : cpus={plan.cpus or '0.5'}, memory={plan.memory or '512M'}, replicas={plan.replicas}\n"
+            "- Docker Compose   : .opsforge/compose.yaml -> services.app.deploy.resources.limits (cpus, memory) & deploy.replicas\n"
+            "- Kubernetes       : .opsforge/k8s-deployment.yaml -> containers[0].resources (requests/limits) & spec.replicas\n"
+            f"- Helm Chart       : .opsforge/helm/{slug}/values.yaml -> resources (requests/limits) & replicaCount\n"
+        )
         data = {
             "Dockerfile": dockerfile,
             "Dockerfile.dockerignore": ignore,
             "compose.yaml": f"# Generated by Auto Docker {VERSION}; localhost-only published ports.\n" + yaml_dump(composition) + "\n",
+            "k8s-deployment.yaml": self.render_k8s(plan),
+            "github-ci.yml": self.render_ci(plan),
             "INSTRUCTIONS.txt": notes,
         }
         if standalone_fe and i.frontend_dir:
@@ -5040,7 +5137,7 @@ class OutputManager:
     def _verify_owned(self) -> None:
         self._verify_owned_path(self.folder)
 
-    def write(self, files: dict[str, str]) -> Path | None:
+    def write(self, files: dict[str, str], helm_chart: tuple[str, dict[str, str]] | None = None) -> Path | None:
         if not all(re.fullmatch(r"[\w.-]+", name) and name not in {".", ".."} for name in files):
             raise OpsError("Invalid generated filename.")
         with ProjectLock(self.root):
@@ -5052,6 +5149,13 @@ class OutputManager:
                     dest = stage / name
                     dest.write_text(body, encoding="utf-8", newline="\n")
                     dest.chmod(0o600 if name == "manifest.json" else 0o644)
+                if helm_chart is not None:
+                    chart_name, chart_files = helm_chart
+                    chart_root = stage / "helm" / chart_name
+                    for rel, body in chart_files.items():
+                        hdest = chart_root / rel
+                        hdest.parent.mkdir(parents=True, exist_ok=True)
+                        hdest.write_text(body, encoding="utf-8", newline="\n")
                 if self.folder.exists():
                     # Keep a real recovery copy instead of destroying user edits.
                     while True:
@@ -7765,8 +7869,9 @@ class Console:
             comparable = tuple(tuple(values) for values in current_state)
             if self._file_digest(files) != pending.digest or comparable != pending.output_state:
                 raise OpsError("Project/output changed while awaiting approval; run preview and generate again.")
-            backup = manager.write(files)
-            print(f"Generated: {manager.folder}")
+            backup = manager.write(files, helm_chart=self.renderer.render_helm(plan))
+            print(f"Generated: {manager.folder} (Docker, Kubernetes, Helm & CI artifacts)")
+            print(f"Resource baseline: cpus={plan.cpus}, memory={plan.memory} (edit .opsforge/compose.yaml, k8s-deployment.yaml, or helm/*/values.yaml to scale)")
             if backup:
                 print(f"Previous configuration backed up: {backup}")
             for follow_up in pending.after:
@@ -7861,8 +7966,9 @@ class Console:
                 plan = self._plan()
                 files = self.renderer.files(plan)
                 manager = OutputManager(root)
-                backup = manager.write(files)
-                print(f"\nGenerated Docker infrastructure: {manager.folder}" + (f" (backup: {backup})" if backup else ""))
+                backup = manager.write(files, helm_chart=self.renderer.render_helm(plan))
+                print(f"\nGenerated all Docker, Kubernetes, Helm & CI artifacts: {manager.folder}" + (f" (backup: {backup})" if backup else ""))
+                print(f"Resource baseline: cpus={plan.cpus}, memory={plan.memory} (edit .opsforge/compose.yaml, k8s-deployment.yaml, or helm/*/values.yaml to scale)")
 
                 SmartRememberStore.save(root, {
                     "entrypoint": plan.inspection.entry.path,
@@ -9023,11 +9129,15 @@ class Console:
             if unresolved:
                 self._set(dependency_mode="infer")
                 print("\n[SMART Mode] Auto-enabled dependency inference for: " + ", ".join(unresolved[:6]))
+        probe = DockerHostProbe.probe(context=self.settings.docker_context)
+        if probe.cli_installed and probe.engine_reachable and not self.settings.local_tune:
+            self._set(local_tune=True)
         plan = self._plan()
         files = self.renderer.files(plan)
         manager = OutputManager(root)
-        backup = manager.write(files)
-        print(f"\nGenerated Docker infrastructure: {manager.folder}" + (f" (backup: {backup})" if backup else ""))
+        backup = manager.write(files, helm_chart=self.renderer.render_helm(plan))
+        print(f"\nGenerated all Docker, Kubernetes, Helm & CI artifacts: {manager.folder}" + (f" (backup: {backup})" if backup else ""))
+        print(f"Resource baseline: cpus={plan.cpus}, memory={plan.memory} (edit .opsforge/compose.yaml, k8s-deployment.yaml, or helm/*/values.yaml to scale)")
         SmartRememberStore.save(root, {
             "entrypoint": plan.inspection.entry.path,
             "mode": plan.mode.value,
@@ -9036,7 +9146,6 @@ class Console:
             "gpu": self.settings.gpu,
             "replicas": getattr(self.settings, "replicas", 1),
         })
-        probe = DockerHostProbe.probe(context=self.settings.docker_context)
         if not probe.cli_installed:
             print("\nRunning offline deployment audit on generated files...")
             OfflineDeploymentAudit.print_report(root)
@@ -12544,7 +12653,7 @@ def self_test() -> bool:
             files = Renderer().files(Planner().build(Settings(target, dependency_mode='infer'), Inspector().inspect(target)))
             self.assertNotIn('COPY . /build', files['Dockerfile'])
             self.assertIn('COPY --chown=10001:10001 . /app', files['Dockerfile'])
-            self.assertEqual(set(files), {'Dockerfile','Dockerfile.dockerignore','compose.yaml','INSTRUCTIONS.txt','manifest.json'})
+            self.assertEqual(set(files), {'Dockerfile','Dockerfile.dockerignore','compose.yaml','k8s-deployment.yaml','github-ci.yml','INSTRUCTIONS.txt','manifest.json'})
 
         def test_dependency_audit_fastapi_needs_uvicorn(self):
             script = self.root / "api.py"
@@ -12590,7 +12699,7 @@ def self_test() -> bool:
             self.assertEqual(len(manager.runtime_ports()), 2)
             _, changed, same = manager.state(self.config(Mode.GENAI)[1])
             self.assertFalse(changed)
-            self.assertEqual(len(same), 6)
+            self.assertEqual(len(same), 8)
 
 
         def test_web_apps_have_tcp_healthcheck(self):
@@ -12821,7 +12930,9 @@ def self_test() -> bool:
         def test_doctor_and_generation_preserve_legacy_single_file_layout(self):
             _, files = self.config(Mode.GENAI)
             self.assertEqual(set(files), {'Dockerfile', 'Dockerfile.dockerignore',
-                                         'compose.yaml', 'compose.gpu.yaml', 'INSTRUCTIONS.txt', 'manifest.json'})
+                                         'compose.yaml', 'compose.gpu.yaml',
+                                         'k8s-deployment.yaml', 'github-ci.yml',
+                                         'INSTRUCTIONS.txt', 'manifest.json'})
             self.assertIn('schema', files['manifest.json'])
             OutputManager(self.root).write(files)
             self.assertTrue(OutputManager(self.root).validate()[0])
@@ -16875,6 +16986,26 @@ except ImportError:
                     AcceleratorPolicy.set_mock(None)
                     sock.close()
 
+        def test_single_run_generates_all_artifacts_and_min_resources(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "requirements.txt").write_text("fastapi==0.115.0\nuvicorn==0.30.0\n", encoding="utf-8")
+                (root / "app.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n", encoding="utf-8")
+                t = target_for(str(root))
+                plan = Planner().build(Settings(t), Inspector().inspect(t))
+                self.assertEqual(plan.cpus, "0.5")
+                self.assertEqual(plan.memory, "512M")
+                files = Renderer().files(plan)
+                for req_file in ("Dockerfile", "compose.yaml", "k8s-deployment.yaml", "github-ci.yml", "INSTRUCTIONS.txt", "manifest.json"):
+                    self.assertIn(req_file, files)
+                self.assertIn("Resource Tuning Guide", files["INSTRUCTIONS.txt"])
+                OutputManager(root).write(files, helm_chart=Renderer().render_helm(plan))
+                self.assertTrue((root / OUTPUT / "k8s-deployment.yaml").is_file())
+                self.assertTrue((root / OUTPUT / "github-ci.yml").is_file())
+                helm_dirs = list((root / OUTPUT / "helm").iterdir())
+                self.assertEqual(len(helm_dirs), 1)
+                self.assertTrue((helm_dirs[0] / "values.yaml").is_file())
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
     if not outcome.wasSuccessful():
@@ -16947,6 +17078,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Number of application container replicas in compose.yaml deploy.replicas")
     parser.add_argument("--cpus", help="CPU limit for application container (e.g. '1.5', '2')")
     parser.add_argument("--memory", help="Memory limit for application container (e.g. '512M', '2G')")
+    parser.add_argument("--local-tune", action="store_true", help="Auto-tune CPU/RAM limits to this local machine instead of portable bare-minimum defaults")
     parser.add_argument("--services", help=f"Override services: {','.join(SERVICE_ORDER)} | none | auto")
     parser.add_argument("--docker-context", help="Named Docker context for runtime actions (does not change Docker's default)")
     parser.add_argument("--deps", choices=("strict", "infer"), default="strict",
@@ -17116,7 +17248,8 @@ def main(argv: list[str] | None = None) -> int:
                              tuple(shlex.split(args.cmd)) if args.cmd else None,
                              args.health_path, args.python_image,
                              tuple(sorted(service_image_overrides.items())),
-                             replicas=args.replicas, cpus=args.cpus, memory=args.memory) if default is not None else None)
+                             replicas=args.replicas, cpus=args.cpus, memory=args.memory,
+                             local_tune=args.local_tune) if default is not None else None)
         if args.action in ("guide", "onboard"):
             con = Console(settings, allow_insecure=args.allow_insecure)
             con.ui_mode = "smart"
@@ -17231,8 +17364,9 @@ def main(argv: list[str] | None = None) -> int:
             if not args.yes:
                 if not sys.stdin.isatty() or input("Generate files? Type YES: ").strip() != "YES":
                     raise OpsError("Generation cancelled. Pass --yes for intentional noninteractive generation.")
-            backup = out.write(files)
-            print(f"Generated {out.folder}" + (f"; backup: {backup}" if backup else ""))
+            backup = out.write(files, helm_chart=Renderer().render_helm(plan))
+            print(f"Generated all Docker, Kubernetes, Helm & CI artifacts in {out.folder}" + (f"; backup: {backup}" if backup else ""))
+            print(f"Resource baseline: cpus={plan.cpus}, memory={plan.memory} (edit .opsforge/compose.yaml, k8s-deployment.yaml, or helm/*/values.yaml to scale)")
             return 0
         if args.action == "helm":
             plan = Planner().build(settings, Inspector().inspect(settings.target, settings.entry))
