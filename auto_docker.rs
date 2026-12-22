@@ -497,6 +497,7 @@ pub struct Settings {
     pub command_override: Option<Vec<String>>,
     pub health_path: Option<String>,
     pub python_image: Option<String>,
+    pub local_tune: bool,
 }
 
 impl Settings {
@@ -518,6 +519,7 @@ impl Settings {
             command_override: None,
             health_path: Some("/health".to_string()),
             python_image: None,
+            local_tune: false,
         }
     }
 }
@@ -2147,6 +2149,27 @@ fn get_package_footprint(name: &str) -> (u64, u64, bool) {
 // 9. Accelerator Policy & GPU Detection
 // ============================================================================
 
+pub struct HostSystemProbe;
+
+impl HostSystemProbe {
+    pub fn cpu_count() -> usize {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2)
+    }
+
+    pub fn recommended_limits(is_ml: bool) -> (String, String) {
+        let cpus = Self::cpu_count();
+        let max_c = if is_ml { 4.0 } else { 2.0 };
+        let target_c = ((cpus as f64) * 0.5).max(0.5).min(max_c);
+        let cpu_str = if (target_c.fract()).abs() < 0.01 {
+            format!("{:.0}", target_c)
+        } else {
+            format!("{:.1}", target_c)
+        };
+        let mem_str = if is_ml { "2G".to_string() } else { "1G".to_string() };
+        (cpu_str, mem_str)
+    }
+}
+
 pub struct AcceleratorPolicy;
 
 impl AcceleratorPolicy {
@@ -2768,6 +2791,27 @@ impl Planner {
             }
         });
 
+        let is_ml_workload = settings.gpu
+            || services.iter().any(|s| s == "ollama" || s == "mlflow")
+            || inspection.entry.required_imports.iter().any(|i| i == "torch" || i == "tensorflow" || i == "jax");
+        let mut warnings = Vec::new();
+        let (eff_cpus, eff_memory) = if settings.cpus.is_none() && settings.memory.is_none() {
+            if settings.local_tune {
+                let (c, m) = HostSystemProbe::recommended_limits(is_ml_workload);
+                (Some(c), Some(m))
+            } else {
+                let c = if is_ml_workload { "1.0" } else { "0.5" }.to_string();
+                let m = if is_ml_workload { "1G" } else { "512M" }.to_string();
+                warnings.push(format!(
+                    "Portable bare-minimum resources applied (cpus={}, memory={}). Increase or decrease in .opsforge/compose.yaml (deploy.resources), .opsforge/k8s-deployment.yaml, or .opsforge/helm/*/values.yaml.",
+                    c, m
+                ));
+                (Some(c), Some(m))
+            }
+        } else {
+            (settings.cpus.clone(), settings.memory.clone())
+        };
+
         Ok(Plan {
             inspection,
             mode,
@@ -2775,7 +2819,7 @@ impl Planner {
             gpu: settings.gpu,
             command,
             services,
-            warnings: Vec::new(),
+            warnings,
             published_ports,
             inferred_packages,
             execution_kind,
@@ -2783,8 +2827,8 @@ impl Planner {
             python_image,
             persistent_dirs,
             replicas: settings.replicas,
-            cpus: settings.cpus.clone(),
-            memory: settings.memory.clone(),
+            cpus: eff_cpus,
+            memory: eff_memory,
             resource_budget: None,
         })
     }
@@ -2806,6 +2850,9 @@ impl Renderer {
         map.insert("INSTRUCTIONS.txt".to_string(), Self::instructions(plan));
         map.insert("k8s-deployment.yaml".to_string(), Self::k8s(plan));
         map.insert("github-ci.yml".to_string(), Self::ci(plan));
+        if let Some(gpu_yaml) = Self::gpu_overlay(plan) {
+            map.insert("compose.gpu.yaml".to_string(), gpu_yaml);
+        }
         map
     }
 
@@ -3443,11 +3490,25 @@ impl Renderer {
     }
 
     pub fn instructions(plan: &Plan) -> String {
+        let slug: String = plan
+            .inspection
+            .project_name()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let slug = if slug.is_empty() { "app".to_string() } else { slug };
         format!(
-            "================================================================================\nAUTO DOCKER v{} DEPLOYMENT INSTRUCTIONS\n================================================================================\n\n1. Start stack:\n   docker compose -f .opsforge/compose.yaml up -d --build\n\n2. View logs:\n   docker compose -f .opsforge/compose.yaml logs -f\n\n3. Stop stack:\n   docker compose -f .opsforge/compose.yaml down\n\nVerification:\n   Entrypoint: {}\n   Execution: {}\n",
+            "================================================================================\nAUTO DOCKER v{} DEPLOYMENT INSTRUCTIONS\n================================================================================\n\n1. Start stack:\n   docker compose -f .opsforge/compose.yaml up -d --build\n\n2. View logs:\n   docker compose -f .opsforge/compose.yaml logs -f\n\n3. Stop stack:\n   docker compose -f .opsforge/compose.yaml down\n\nVerification:\n   Entrypoint: {}\n   Execution: {}\n\nResource Tuning Guide (Where to Increase or Decrease):\n- Current Baseline : cpus={}, memory={}, replicas={}\n- Docker Compose   : .opsforge/compose.yaml -> services.app.deploy.resources.limits (cpus, memory) & deploy.replicas\n- Kubernetes       : .opsforge/k8s-deployment.yaml -> containers[0].resources (requests/limits) & spec.replicas\n- Helm Chart       : .opsforge/helm/{}/values.yaml -> resources (requests/limits) & replicaCount\n",
             VERSION,
             plan.inspection.entry.rel_path,
-            plan.execution_kind.as_str()
+            plan.execution_kind.as_str(),
+            plan.cpus.as_deref().unwrap_or("0.5"),
+            plan.memory.as_deref().unwrap_or("512M"),
+            plan.replicas,
+            slug
         )
     }
 
@@ -4044,12 +4105,24 @@ impl OutputManager {
 
         for (name, content) in files {
             let dest = self.folder.join(name);
-            let tmp = self.folder.join(format!("{}.tmp", name));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| OpsError::General(e.to_string()))?;
+            }
+            let tmp = dest.with_extension("tmp");
             fs::write(&tmp, content).map_err(|e| OpsError::General(e.to_string()))?;
             fs::rename(&tmp, &dest).map_err(|e| OpsError::General(e.to_string()))?;
         }
 
         Ok(backup_dir)
+    }
+
+    pub fn write_all_for_plan(&self, plan: &Plan) -> Result<Option<PathBuf>, OpsError> {
+        let mut files = Renderer::files(plan);
+        let (chart_name, chart_files) = Renderer::helm_chart(plan);
+        for (rel, body) in chart_files {
+            files.insert(format!("helm/{}/{}", chart_name, rel), body);
+        }
+        self.write(&files)
     }
 
     pub fn validate(&self) -> (bool, Vec<String>) {
@@ -5716,9 +5789,17 @@ impl Console {
                     println!("Failed to acquire project lock!");
                     return;
                 }
-                let res = OutputManager::write_plan(&root, &Renderer::dockerfile(&plan), &Renderer::compose(&plan));
+                let om = OutputManager::new(&root);
+                let res = om.write_all_for_plan(&plan);
                 match res {
-                    Ok(()) => println!("Successfully generated Dockerfile and docker-compose.yml!"),
+                    Ok(_) => {
+                        println!("Generated all Docker, Kubernetes, Helm & CI artifacts in: {}", om.folder().display());
+                        println!(
+                            "Resource baseline: cpus={}, memory={} (edit .opsforge/compose.yaml, k8s-deployment.yaml, or helm/*/values.yaml to scale)",
+                            plan.cpus.as_deref().unwrap_or("0.5"),
+                            plan.memory.as_deref().unwrap_or("512M")
+                        );
+                    }
                     Err(e) => println!("Failed to write files: {}", e),
                 }
             }
@@ -5890,9 +5971,17 @@ pub fn print_usage() {
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), OpsError> {
+    const KNOWN_ACTIONS: &[&str] = &[
+        "smart", "doctor", "self-test", "plan", "generate", "build", "up", "down",
+        "clean", "verify", "helm", "k8s", "ci", "admit",
+    ];
     let mut command: Option<String> = None;
     let mut project_path: Option<PathBuf> = None;
     let mut force_gpu = false;
+    let mut force_yes = false;
+    let mut local_tune = false;
+    let mut force_cpus: Option<String> = None;
+    let mut force_memory: Option<String> = None;
     let mut force_mode: Option<Mode> = None;
 
     let mut i = 0;
@@ -5912,6 +6001,24 @@ pub fn run_cli(args: &[String]) -> Result<(), OpsError> {
             "--gpu" => {
                 force_gpu = true;
             }
+            "--yes" => {
+                force_yes = true;
+            }
+            "--local-tune" => {
+                local_tune = true;
+            }
+            "--cpus" => {
+                if i + 1 < args.len() {
+                    force_cpus = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            }
+            "--memory" => {
+                if i + 1 < args.len() {
+                    force_memory = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            }
             "--mode" => {
                 if i + 1 < args.len() {
                     force_mode = match args[i + 1].to_lowercase().as_str() {
@@ -5929,19 +6036,40 @@ pub fn run_cli(args: &[String]) -> Result<(), OpsError> {
                     i += 1;
                 }
             }
-            subcmd if !subcmd.starts_with('-') && command.is_none() => {
-                command = Some(subcmd.to_string());
+            pos if !pos.starts_with('-') => {
+                let lower = pos.to_lowercase();
+                if KNOWN_ACTIONS.contains(&lower.as_str()) && command.is_none() {
+                    command = Some(lower);
+                } else if project_path.is_none() {
+                    project_path = Some(PathBuf::from(pos));
+                }
             }
             _ => {}
         }
         i += 1;
     }
 
+    if command.is_none() && project_path.is_some() {
+        command = Some("smart".to_string());
+    }
+
     let cwd = project_path.unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let target = target_for_path(&cwd)?;
+    let target = target_for(&cwd.display().to_string())?;
     let mut settings = Settings::new(target);
     if force_gpu {
         settings.gpu = true;
+    }
+    if force_yes {
+        settings.yes = true;
+    }
+    if local_tune || command.as_deref() == Some("up") {
+        settings.local_tune = true;
+    }
+    if force_cpus.is_some() {
+        settings.cpus = force_cpus;
+    }
+    if force_memory.is_some() {
+        settings.memory = force_memory;
     }
     if let Some(m) = force_mode {
         settings.mode = m;
@@ -7655,6 +7783,32 @@ pub fn run_self_test() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_137_single_run_all_artifacts_min_resources_and_flexible_cli() {
+        let dir = make_test_dir("t137_all_artifacts");
+        fs::write(dir.join("requirements.txt"), "fastapi==0.115.0\nuvicorn==0.30.0\n").unwrap();
+        fs::write(dir.join("app.py"), "from fastapi import FastAPI\napp = FastAPI()\n").unwrap();
+        let target = target_for_path(&dir).unwrap();
+        let settings = Settings::new(target);
+        let plan = Planner::build(&settings, Inspector::inspect(&settings.target, None).unwrap()).unwrap();
+        assert_eq!(plan.cpus.as_deref(), Some("0.5"));
+        assert_eq!(plan.memory.as_deref(), Some("512M"));
+        let om = OutputManager::new(&dir);
+        let _ = om.write_all_for_plan(&plan).unwrap();
+        assert!(dir.join(".opsforge").join("Dockerfile").is_file());
+        assert!(dir.join(".opsforge").join("compose.yaml").is_file());
+        assert!(dir.join(".opsforge").join("k8s-deployment.yaml").is_file());
+        assert!(dir.join(".opsforge").join("github-ci.yml").is_file());
+        assert!(dir.join(".opsforge").join("INSTRUCTIONS.txt").is_file());
+        let instr = fs::read_to_string(dir.join(".opsforge").join("INSTRUCTIONS.txt")).unwrap();
+        assert!(instr.contains("Resource Tuning Guide"));
+        assert!(dir.join(".opsforge").join("helm").exists());
+
+        // Verify flexible path-first CLI invocation works without error
+        let args = vec![dir.display().to_string(), "generate".to_string()];
+        assert!(run_cli(&args).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ------------------------------------------------------------------------
     // Execute all 118 regression tests
     // ------------------------------------------------------------------------
@@ -7809,6 +7963,7 @@ pub fn run_self_test() {
     run_test!(test_134_enterprise_prod_grade_artifacts);
     run_test!(test_135_dynamic_port_allocation_avoids_conflicts);
     run_test!(test_136_portable_gpu_overlay_and_target_admission);
+    run_test!(test_137_single_run_all_artifacts_min_resources_and_flexible_cli);
 
     println!("--------------------------------------------------------------------------------");
     println!("Test Results: {} passed, {} failed, {} total", passed, failed, passed + failed);
