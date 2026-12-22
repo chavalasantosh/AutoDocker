@@ -25,3 +25,4 @@ dependencies = []
 [project.scripts]
 auto-docker = "auto_docker:main"
 autodocker = "auto_docker:main"
+auto-infra = "auto_infra:main"

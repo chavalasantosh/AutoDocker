@@ -59,7 +59,7 @@ SKIP_DIRS = frozenset({
     ".tox", ".nox", "site-packages", "dist", "build", ".next",
     ".idea", ".vscode", ".auto-docker", OUTPUT,
 })
-SKIP_FILES = frozenset({"setup.py", "conftest.py", "opsforge.py", "auto_docker.py"})
+SKIP_FILES = frozenset({"setup.py", "conftest.py", "opsforge.py", "auto_docker.py", "auto_infra.py"})
 MODES = ("auto", "base", "mlops", "llmops", "genaiops")
 SERVICE_ORDER = ("mlflow", "ollama", "redis", "postgres", "prometheus", "grafana")
 EXECUTION_KINDS = ("auto", "web", "batch", "interactive")
@@ -4008,7 +4008,7 @@ auto_docker.py
 auto_docker_*.py
 """
         # A consciously selected entrypoint must not disappear from the build context.
-        if i.entry.path in {"opsforge.py", "auto_docker.py"} or i.entry.path.startswith(("opsforge_", "auto_docker_")):
+        if i.entry.path in {"opsforge.py", "auto_docker.py", "auto_infra.py"} or i.entry.path.startswith(("opsforge_", "auto_docker_")):
             ignore += "!" + i.entry.path + "\n"
         notes = (
             "Auto Docker 3.0 RC3 — local Docker environment\n"
@@ -17006,6 +17006,16 @@ except ImportError:
                 self.assertEqual(len(helm_dirs), 1)
                 self.assertTrue((helm_dirs[0] / "values.yaml").is_file())
 
+        def test_flexible_cli_invocation_order(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "requirements.txt").write_text("fastapi==0.115.0\n", encoding="utf-8")
+                (root / "app.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n", encoding="utf-8")
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(main([str(root), "generate", "--yes"]), 0)
+                self.assertTrue((root / OUTPUT / "compose.yaml").is_file())
+                self.assertTrue((root / OUTPUT / "k8s-deployment.yaml").is_file())
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
     if not outcome.wasSuccessful():
@@ -17053,7 +17063,10 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     if argv and not argv[0].startswith("-") and argv[0] not in KNOWN_ACTIONS:
-        argv = ["smart", argv[0]] + argv[1:]
+        if len(argv) >= 2 and not argv[1].startswith("-") and argv[1] in KNOWN_ACTIONS:
+            argv = [argv[1], argv[0]] + argv[2:]
+        else:
+            argv = ["smart", argv[0]] + argv[1:]
 
     parser = argparse.ArgumentParser(description="Auto Docker: generate Docker infrastructure from one Python script")
     parser.add_argument("action", nargs="?", default="smart", choices=(
@@ -17207,15 +17220,21 @@ def main(argv: list[str] | None = None) -> int:
         except OpsError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
+    if args.action in ("preview", "inspect", "admit", "audit", "preflight", "ports") and args.path is None:
+        args.path = "."
     if args.action not in ("console", "smart", "wizard", "quick", "autopilot") and args.path is None:
         print("ERROR: Pass the explicit project path or Python file for this CLI action.", file=sys.stderr)
         return 2
     default = args.path
     if default is None:
-        # For the interactive console only, suggest the script's sibling project.
-        sibling = Path(__file__).resolve().parent
-        if sibling != Path.home().resolve() and sibling != Path(sibling.anchor):
-            default = str(sibling)
+        # Prefer the user's current working directory when safe; fall back to script folder.
+        cwd_resolved = Path.cwd().resolve()
+        if cwd_resolved != Path.home().resolve() and cwd_resolved != Path(cwd_resolved.anchor):
+            default = str(cwd_resolved)
+        else:
+            sibling = Path(__file__).resolve().parent
+            if sibling != Path.home().resolve() and sibling != Path(sibling.anchor):
+                default = str(sibling)
     try:
         port_overrides: list[tuple[str, int]] = []
         for entry in args.host_port:
