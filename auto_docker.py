@@ -998,6 +998,7 @@ def _check_source(path: Path, root: Path) -> Candidate:
                         app_var_name = t.id
             if top_level_app:
                 break
+    has_create_app = any(isinstance(n, ast.FunctionDef) and n.name == "create_app" for n in tree.body)
     needs_stdin = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -1027,10 +1028,22 @@ def _check_source(path: Path, root: Path) -> Candidate:
     framework = "python"
     if "streamlit" in imports:
         framework = "streamlit"
-    elif "fastapi" in imports and top_level_app:
+    elif "fastapi" in imports and (top_level_app or has_create_app):
         framework = "fastapi"
-    elif "flask" in imports and top_level_app:
+        if not top_level_app and has_create_app:
+            top_level_app = True
+            app_var_name = "create_app"
+    elif "flask" in imports and (top_level_app or has_create_app):
         framework = "flask"
+        if not top_level_app and has_create_app:
+            top_level_app = True
+            app_var_name = "create_app"
+    elif "django" in imports or path.name.lower() == "manage.py":
+        framework = "django"
+    elif "celery" in imports and top_level_app:
+        framework = "celery"
+    elif "dash" in imports and top_level_app:
+        framework = "dash"
     elif "gradio" in imports:
         framework = "gradio"
     name = path.name.lower()
@@ -2054,7 +2067,14 @@ def inspect_rust_project(root: Path, selected: str | None = None) -> Inspection:
         except Exception:
             pass
 
-    entrypoint = selected or ("src/main.rs" if (root / "src" / "main.rs").is_file() else "Cargo.toml")
+    entrypoint = selected
+    if entrypoint is None:
+        if (root / "src" / "main.rs").is_file():
+            entrypoint = "src/main.rs"
+        else:
+            bin_dir = root / "src" / "bin"
+            first_bin = next(sorted(bin_dir.glob("*.rs")), None) if bin_dir.is_dir() else None
+            entrypoint = first_bin.relative_to(root).as_posix() if first_bin else "Cargo.toml"
     candidate = Candidate(
         path=entrypoint,
         score=100,
@@ -3039,12 +3059,16 @@ class Planner:
             port = settings.port
         elif lang == "nodejs":
             port = 5173 if f == "vite" else 3000
-        elif lang in ("go", "rust", "java", "dotnet"):
+        elif lang == "go":
+            port = 8080
+        elif lang == "rust":
+            port = 8000 if f == "rocket" else (50051 if f == "tonic" else 8080)
+        elif lang in ("java", "dotnet"):
             port = 8080
         elif lang == "static":
             port = 80
         else:
-            port = {"fastapi": 8000, "flask": 5000, "streamlit": 8501, "gradio": 7860}.get(f)
+            port = {"fastapi": 8000, "flask": 5000, "streamlit": 8501, "gradio": 7860, "django": 8000, "dash": 8050}.get(f)
 
         if port is not None and not (80 <= port <= 65535):
             raise OpsError("App port must be between 80 and 65535.")
@@ -3054,10 +3078,12 @@ class Planner:
         if kind == "auto":
             if lang != "python":
                 kind = "web"
+            elif f == "celery":
+                kind = "batch"
             else:
                 kind = ("web" if f != "python" else
                         "interactive" if inspection.entry.needs_stdin else "batch")
-        if lang == "python" and f != "python" and kind != "web":
+        if lang == "python" and f not in ("python", "celery") and kind != "web":
             raise OpsError("Web-framework entrypoints must use 'kind web'.")
         if kind == "web" and port is None:
             raise OpsError("Web applications need a port; set 'port 8080' or --port 8080.")
@@ -3112,12 +3138,23 @@ class Planner:
         elif lang == "static":
             command = ("nginx", "-g", "daemon off;")
         elif f == "fastapi":
-            command = ("python", "-m", "uvicorn", f"{dotted_module}:{app_var}", "--app-dir", app_directory,
-                       "--host", "0.0.0.0", "--port", str(port))
+            factory_flag = ("--factory",) if app_var == "create_app" else ()
+            command = ("python", "-m", "uvicorn", f"{dotted_module}:{app_var}", *factory_flag,
+                       "--app-dir", app_directory, "--host", "0.0.0.0", "--port", str(port))
         elif f == "flask":
             flask_target = f"{dotted_module}:{app_var}" if "." in dotted_module else f"{entry}:{app_var}"
             command = ("python", "-m", "flask", "--app", flask_target, "run",
                        "--host", "0.0.0.0", "--port", str(port))
+        elif f == "django":
+            wsgi_files = sorted(inspection.root.glob("*/wsgi.py"))
+            req_txt = (inspection.root / "requirements.txt").read_text(encoding="utf-8", errors="ignore").lower() if (inspection.root / "requirements.txt").is_file() else ""
+            if wsgi_files and "gunicorn" in req_txt:
+                wsgi_pkg = wsgi_files[0].parent.name
+                command = ("python", "-m", "gunicorn", f"{wsgi_pkg}.wsgi:application", "--bind", f"0.0.0.0:{port}")
+            else:
+                command = ("python", "manage.py", "runserver", f"0.0.0.0:{port}")
+        elif f == "celery":
+            command = ("python", "-m", "celery", "-A", f"{dotted_module}:{app_var}", "worker", "--loglevel=info")
         elif f == "streamlit":
             command = ("python", "-m", "streamlit", "run", entry, "--server.address=0.0.0.0", f"--server.port={port}")
         else:
@@ -3477,6 +3514,8 @@ class Renderer:
                 f"CMD {json.dumps(list(plan.command), ensure_ascii=False)}\n"
             )
         elif lang == "rust":
+            rust_bin = getattr(i.entry, "app_var", "app") or "app"
+            safe_bin = rust_bin if re.fullmatch(r"[A-Za-z0-9_-]+", rust_bin) else "app"
             dockerfile = (
                 "# syntax=docker/dockerfile:1\n"
                 f"ARG RUST_IMAGE={base}\n"
@@ -3486,7 +3525,7 @@ class Renderer:
                 "COPY Cargo.toml Cargo.lock* ./\n"
                 "RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release || true\n"
                 "COPY . .\n"
-                "RUN find src -name '*.rs' -exec touch {} + && cargo build --release && (cp target/release/$(cargo metadata --no-deps --format-version 1 2>/dev/null | grep -o '\"name\":\"[^\"]*\"' | head -1 | cut -d '\"' -f4 || echo app) /build/app 2>/dev/null || (find target/release -maxdepth 1 -type f -executable | head -1 | xargs -I {} cp {} /build/app))\n\n"
+                f"RUN find src -name '*.rs' -exec touch {{}} + && cargo build --release && (cp target/release/{safe_bin} /build/app 2>/dev/null || cp target/release/$(cargo metadata --no-deps --format-version 1 2>/dev/null | grep -o '\"name\":\"[^\"]*\"' | head -1 | cut -d '\"' -f4 || echo app) /build/app 2>/dev/null || (find target/release -maxdepth 1 -type f -executable | head -1 | xargs -I {{}} cp {{}} /build/app))\n\n"
                 "FROM alpine:3.20 AS runtime\n"
                 "RUN apk add --no-cache ca-certificates && addgroup -S -g 10001 app && adduser -S -u 10001 -G app app\n"
                 "WORKDIR /app\n"
@@ -4133,6 +4172,13 @@ auto_docker_*.py
                 "  evaluation_interval: 15s\n\n"
                 "scrape_configs:\n" + "".join(scrape_configs)
             )
+        if "postgres" in plan.services or "grafana" in plan.services:
+            env_lines = ["# Copy to .env and set strong values before production deployment\n"]
+            if "postgres" in plan.services:
+                env_lines.append("POSTGRES_PASSWORD=change_me_postgres\n")
+            if "grafana" in plan.services:
+                env_lines.append("GRAFANA_ADMIN_PASSWORD=change_me_grafana\n")
+            data[".env.example"] = "".join(env_lines)
         gpu_capable = plan.gpu or ("ollama" in plan.services) or any(
             pkg in plan.inspection.entry.required_imports for pkg in ("torch", "tensorflow", "jax")
         )
@@ -5201,6 +5247,8 @@ class OutputManager:
             known = known | {"nginx.conf"}
         if "compose.gpu.yaml" in expected_files:
             known = known | {"compose.gpu.yaml"}
+        if ".env.example" in expected_files:
+            known = known | {".env.example"}
         errors: list[str] = []
         runtime = manifest.get('runtime')
         valid_services = ('app', 'frontend', *SERVICE_ORDER)
@@ -17015,6 +17063,34 @@ except ImportError:
                     self.assertEqual(main([str(root), "generate", "--yes"]), 0)
                 self.assertTrue((root / OUTPUT / "compose.yaml").is_file())
                 self.assertTrue((root / OUTPUT / "k8s-deployment.yaml").is_file())
+
+        def test_python_factory_django_celery_and_rust_frameworks(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                r = Path(tmp)
+                # 1. FastAPI create_app factory
+                (r / "main.py").write_text("from fastapi import FastAPI\ndef create_app():\n    return FastAPI()\n", encoding="utf-8")
+                plan = Planner().build(Settings(target_for(str(r))), Inspector().inspect(target_for(str(r))))
+                self.assertIn("--factory", plan.command)
+                self.assertIn("main:create_app", plan.command)
+
+                # 2. Celery worker
+                (r / "main.py").unlink()
+                (r / "worker.py").write_text("from celery import Celery\napp = Celery('tasks')\n", encoding="utf-8")
+                cplan = Planner().build(Settings(target_for(str(r))), Inspector().inspect(target_for(str(r))))
+                self.assertEqual(cplan.execution_kind, "batch")
+                self.assertIn("celery", cplan.command)
+
+                # 3. Rust Rocket framework + .env.example for postgres
+                (r / "worker.py").unlink()
+                (r / "src").mkdir()
+                (r / "Cargo.toml").write_text('[package]\nname = "api-rs"\nversion = "0.1.0"\n[dependencies]\nrocket = "0.5"\n', encoding="utf-8")
+                (r / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+                rs_plan = Planner().build(Settings(target_for(str(r)), services_override=("postgres",)), Inspector().inspect(target_for(str(r))))
+                self.assertEqual(rs_plan.port, 8000)
+                rs_files = Renderer().files(rs_plan)
+                self.assertIn("target/release/api-rs", rs_files["Dockerfile"])
+                self.assertIn(".env.example", rs_files)
+                self.assertIn("POSTGRES_PASSWORD=", rs_files[".env.example"])
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
