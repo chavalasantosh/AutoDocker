@@ -10,45 +10,8 @@ permissions:
   contents: write
 
 jobs:
-  build-native-binaries:
-    name: Build Native Rust Binary (${{ matrix.target_name }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target_name: autodocker-linux-x86_64
-            ext: ""
-          - os: macos-latest
-            target_name: autodocker-macos-arm64
-            ext: ""
-          - os: windows-latest
-            target_name: autodocker-windows-x86_64
-            ext: ".exe"
-
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v6
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Compile Zero-Dependency Release Binary & Run Self-Test
-        shell: bash
-        run: |
-          rustc --edition 2021 -D warnings -O auto_docker.rs -o "${{ matrix.target_name }}${{ matrix.ext }}"
-          ./"${{ matrix.target_name }}${{ matrix.ext }}" self-test
-
-      - name: Upload Native Binary Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target_name }}
-          path: ${{ matrix.target_name }}${{ matrix.ext }}
-
   verify-and-release:
-    name: Build Python Package, Stage Binaries & Publish Release
-    needs: [build-native-binaries]
+    name: Build Python Package & Publish Release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -69,17 +32,11 @@ jobs:
           pip install build wheel
           python -m build
 
-      - name: Download Native Binaries
-        uses: actions/download-artifact@v4
-        with:
-          path: native_bins
-
       - name: Stage All Release Artifacts & Compute SHA256SUMS
         run: |
           mkdir -p release_artifacts
           cp auto_docker.py release_artifacts/auto_docker.py
           cp dist/* release_artifacts/
-          find native_bins -type f -exec cp {} release_artifacts/ \;
           cd release_artifacts
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt

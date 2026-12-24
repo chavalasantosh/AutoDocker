@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   empirical-benchmark:
-    name: 15-Archetype Python vs Rust Benchmark & Live Compose Validation
+    name: 15-Archetype Benchmark & Live Compose Validation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -22,12 +22,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run Benchmark Harness (--compare-rust --live-docker)
+      - name: Run Benchmark Harness (--live-docker)
         run: |
-          python benchmark_harness.py --compare-rust --live-docker --repeats 5 --out-dir benchmark_artifacts
+          python benchmark_harness.py --live-docker --repeats 5 --out-dir benchmark_artifacts
           cat benchmark_artifacts/benchmark_report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Paper Benchmark Artifacts (JSON, CSV, Markdown)

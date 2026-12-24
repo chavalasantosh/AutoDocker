@@ -59,7 +59,7 @@ SKIP_DIRS = frozenset({
     ".tox", ".nox", "site-packages", "dist", "build", ".next",
     ".idea", ".vscode", ".auto-docker", OUTPUT,
 })
-SKIP_FILES = frozenset({"setup.py", "conftest.py", "opsforge.py", "auto_docker.py", "auto_infra.py"})
+SKIP_FILES = frozenset({"setup.py", "conftest.py", "opsforge.py", "auto_docker.py"})
 MODES = ("auto", "base", "mlops", "llmops", "genaiops")
 SERVICE_ORDER = ("mlflow", "ollama", "redis", "postgres", "prometheus", "grafana")
 EXECUTION_KINDS = ("auto", "web", "batch", "interactive")
@@ -4008,7 +4008,7 @@ auto_docker.py
 auto_docker_*.py
 """
         # A consciously selected entrypoint must not disappear from the build context.
-        if i.entry.path in {"opsforge.py", "auto_docker.py", "auto_infra.py"} or i.entry.path.startswith(("opsforge_", "auto_docker_")):
+        if i.entry.path in {"opsforge.py", "auto_docker.py"} or i.entry.path.startswith(("opsforge_", "auto_docker_")):
             ignore += "!" + i.entry.path + "\n"
         notes = (
             "Auto Docker 3.0 RC3 — local Docker environment\n"

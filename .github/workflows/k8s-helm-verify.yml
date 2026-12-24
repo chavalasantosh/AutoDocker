@@ -24,9 +24,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
       - name: Install Kubeconform
         run: |
           curl -fsSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar -xz -C /tmp
@@ -60,15 +57,3 @@ jobs:
           CHART_BATCH=$(ls -d /tmp/k8s_batch/.opsforge/helm/* | head -n 1)
           helm lint --strict "$CHART_BATCH"
           helm template release-batch "$CHART_BATCH" | kubeconform -strict -summary
-
-      - name: Validate Rust-Generated Helm Chart (Parity Gate)
-        run: |
-          set -euo pipefail
-          rustc --edition 2021 -D warnings -O auto_docker.rs -o /tmp/autodocker_rs
-          mkdir -p /tmp/k8s_rs_web
-          printf 'fastapi\nuvicorn\n' > /tmp/k8s_rs_web/requirements.txt
-          printf 'from fastapi import FastAPI\napp = FastAPI()\n' > /tmp/k8s_rs_web/main.py
-          /tmp/autodocker_rs helm --project /tmp/k8s_rs_web
-          CHART_RS=$(ls -d /tmp/k8s_rs_web/.opsforge/helm/* | head -n 1)
-          helm lint --strict "$CHART_RS"
-          helm template release-rs "$CHART_RS" --set ingress.enabled=true --set autoscaling.enabled=true | kubeconform -strict -summary
