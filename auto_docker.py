@@ -3062,7 +3062,10 @@ class Planner:
         elif lang == "go":
             port = 8080
         elif lang == "rust":
-            port = 8000 if f == "rocket" else (50051 if f == "tonic" else 8080)
+            if f == "rust":
+                port = None
+            else:
+                port = 8000 if f == "rocket" else (50051 if f == "tonic" else 8080)
         elif lang in ("java", "dotnet"):
             port = 8080
         elif lang == "static":
@@ -3076,7 +3079,9 @@ class Planner:
             raise OpsError("Execution kind must be auto, web, batch, or interactive.")
         kind = settings.execution_kind
         if kind == "auto":
-            if lang != "python":
+            if lang == "rust" and f == "rust" and settings.port is None:
+                kind = "batch"
+            elif lang != "python":
                 kind = "web"
             elif f == "celery":
                 kind = "batch"
@@ -5687,9 +5692,18 @@ class ExistingInfrastructure:
         else:
             print('Services    : ' + (', '.join(stack.services) or '(not determined; ask Docker Compose)'))
         print('Helm        : ' + ('found' if stack.has_helm else 'not found'))
-        print('Python deps : ' + ('pyproject.toml ' if stack.has_pyproject else '')
-              + ('uv.lock' if stack.has_uv_lock else '') if (stack.has_pyproject or stack.has_uv_lock)
-              else 'Python deps : (no root manifest detected)')
+        py_deps = []
+        if stack.has_pyproject:
+            py_deps.append("pyproject.toml")
+        if stack.has_uv_lock:
+            py_deps.append("uv.lock")
+        if (stack.root / "requirements.txt").is_file():
+            py_deps.append("requirements.txt")
+        if (stack.root / "requirements").is_dir():
+            py_deps.extend(
+                f"requirements/{p.name}" for p in sorted((stack.root / "requirements").glob("*.txt"))[:6]
+            )
+        print('Python deps : ' + (', '.join(py_deps) if py_deps else '(no root manifest detected)'))
         print('Frontend    : ' + ('found' if stack.has_frontend else 'not found'))
         print('Environment : ' + ('.env exists (values NOT read)' if stack.has_env
                                   else '.env missing; .env.example exists' if stack.has_env_sample
@@ -17091,6 +17105,25 @@ except ImportError:
                 self.assertIn("target/release/api-rs", rs_files["Dockerfile"])
                 self.assertIn(".env.example", rs_files)
                 self.assertIn("POSTGRES_PASSWORD=", rs_files[".env.example"])
+
+        def test_rust_cli_is_batch_and_native_reqs_dir_detected(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                r = Path(tmp)
+                (r / "Cargo.toml").write_text('[package]\nname = "rg-cli"\nversion = "0.1.0"\n', encoding="utf-8")
+                (r / "src").mkdir()
+                (r / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+                cli_plan = Planner().build(Settings(target_for(str(r))), Inspector().inspect(target_for(str(r))))
+                self.assertEqual(cli_plan.execution_kind, "batch")
+                self.assertIsNone(cli_plan.port)
+
+                r2 = Path(tmp) / "dj"
+                r2.mkdir()
+                (r2 / "docker-compose.yml").write_text("services:\n  app:\n    build: .\n", encoding="utf-8")
+                (r2 / "requirements").mkdir()
+                (r2 / "requirements" / "base.txt").write_text("Django>=5.0\n", encoding="utf-8")
+                with patch("sys.stdout", new_callable=io.StringIO) as cap:
+                    self.assertEqual(main(["inspect", str(r2)]), 0)
+                self.assertIn("requirements/base.txt", cap.getvalue())
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
