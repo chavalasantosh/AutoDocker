@@ -27,3 +27,6 @@ autoinfra = "auto_docker:main"
 auto-infra = "auto_docker:main"
 auto-docker = "auto_docker:main"
 autodocker = "auto_docker:main"
+
+[tool.setuptools]
+py-modules = ["auto_docker"]
