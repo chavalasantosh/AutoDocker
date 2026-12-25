@@ -3461,7 +3461,7 @@ class Renderer:
                 else:
                     pm_copy = "COPY package*.json ./\n"
                     pm_install = "RUN npm ci || npm install\n"
-                    pm_build = "RUN if grep -q '\"build\":' package.json; then npm run build --if-present; fi\n\n"
+                    pm_build = "RUN if grep -q '\"build\":' package.json; then npm run build --if-present; fi && npm prune --omit=dev || true\n\n"
                     rt_prep = ""
                 rt_user = "bun" if node_pm == "bun" else "node"
                 dockerfile = (
@@ -3753,6 +3753,7 @@ class Renderer:
             "cap_drop": ["ALL"],
             **({"cap_add": ["CHOWN", "NET_BIND_SERVICE", "SETGID", "SETUID"]} if lang == "static" else {}),
             "stop_grace_period": "30s",
+            "tmpfs": ["/tmp"],
             "environment": ({"NODE_ENV": "production"} if lang == "nodejs" else {"PYTHONUNBUFFERED": "1"} if lang == "python" else {}),
             "logging": {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
         }
@@ -4124,6 +4125,12 @@ auto_docker_*.py
             "- Kubernetes       : .opsforge/k8s-deployment.yaml -> containers[0].resources (requests/limits) & spec.replicas\n"
             f"- Helm Chart       : .opsforge/helm/{slug}/values.yaml -> resources (requests/limits) & replicaCount\n"
         )
+        if plan.persistent_dirs:
+            notes += (
+                "\nLinux Bind-Mount Permissions:\n"
+                f"- Container runs as UID/GID 10001:10001. On Linux hosts, ensure mounted folders ({', '.join(plan.persistent_dirs)}) are writable: sudo chown -R 10001:10001 "
+                + " ".join(plan.persistent_dirs) + "\n"
+            )
         data = {
             "Dockerfile": dockerfile,
             "Dockerfile.dockerignore": ignore,
@@ -17125,6 +17132,25 @@ except ImportError:
                     self.assertEqual(main(["inspect", str(r2)]), 0)
                 self.assertIn("requirements/base.txt", cap.getvalue())
 
+        def test_native_compose_k8s_helm_ci_and_node_prune(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                r = Path(tmp)
+                (r / "docker-compose.yml").write_text("services:\n  db:\n    image: postgres:16\n  web:\n    build: .\n", encoding="utf-8")
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(main(["k8s", str(r), "--yes"]), 0)
+                    self.assertEqual(main(["helm", str(r), "--yes"]), 0)
+                    self.assertEqual(main(["ci", str(r), "--yes"]), 0)
+                self.assertTrue((r / OUTPUT / "k8s-deployment.yaml").is_file())
+                self.assertTrue((r / OUTPUT / "github-ci.yml").is_file())
+                self.assertTrue((r / OUTPUT / "helm").is_dir())
+
+                n = Path(tmp) / "node_app"
+                n.mkdir()
+                (n / "package.json").write_text('{"name":"api","scripts":{"build":"tsc","start":"node dist/index.js"}}', encoding="utf-8")
+                n_files = Renderer().files(Planner().build(Settings(target_for(str(n))), Inspector().inspect(target_for(str(n)))))
+                self.assertIn("npm prune --omit=dev", n_files["Dockerfile"])
+                self.assertIn("tmpfs:", n_files["compose.yaml"])
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     outcome = unittest.TextTestRunner(verbosity=2).run(suite)
     if not outcome.wasSuccessful():
@@ -17443,6 +17469,36 @@ def main(argv: list[str] | None = None) -> int:
                                              allow_insecure=args.allow_insecure)
                 if args.action == 'preflight':
                     return 0 if NativeReadiness.report(settings.target.root, args.compose_file, docker_context=settings.docker_context).ready else 1
+                return 0
+            if args.action in {'k8s', 'helm', 'ci'}:
+                stack = ExistingInfrastructure.discover(settings.target.root)
+                try:
+                    plan = Planner().build(settings, Inspector().inspect(settings.target, settings.entry))
+                except OpsError:
+                    svc_names = tuple(s.name for s in stack.discovered_services if s.name in SERVICE_ORDER)
+                    cand = Candidate("app", 100, frozenset(), True, "python", True, False, frozenset(), frozenset())
+                    insp = Inspection(settings.target.root, cand, None, Mode.BASE, (cand,), 1, (), language="python")
+                    plan = Plan(
+                        insp, Mode.BASE, 8000, settings.gpu, ("python", "app.py"),
+                        svc_names, (), (PublishedPort("app", 8000, 8000),), (),
+                        "web", settings.health_path, "python:3.12-slim-bookworm",
+                        replicas=settings.replicas, cpus=settings.cpus or "0.5", memory=settings.memory or "512M",
+                    )
+                if args.action == "helm":
+                    chart_name, chart_files = Renderer().render_helm(plan)
+                    chart_root = settings.target.root / OUTPUT / "helm" / chart_name
+                    for rel, content in chart_files.items():
+                        dest = chart_root / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(content, encoding="utf-8")
+                    print(f"Generated Helm chart for existing Compose repo: {chart_root}")
+                else:
+                    content = Renderer().render_k8s(plan) if args.action == "k8s" else Renderer().render_ci(plan)
+                    fname = "k8s-deployment.yaml" if args.action == "k8s" else "github-ci.yml"
+                    out_dir = settings.target.root / OUTPUT
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / fname).write_text(content, encoding="utf-8")
+                    print(f"Generated {out_dir / fname} for existing Compose repo")
                 return 0
             if args.action == 'generate':
                 raise OpsError('Existing Compose stack detected; refusing generic generation. '
