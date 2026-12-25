@@ -109,3 +109,18 @@ jobs:
           else
             echo "helm CLI not present on runner; skipping helm lint"
           fi
+
+  rust-verification:
+    name: Rust Core Engine (auto_docker.rs check & test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Single-File Rust Compilation & Self-Test
+        run: |
+          rustc --edition 2021 -D warnings -O auto_docker.rs -o ./auto_docker_rs
+          ./auto_docker_rs self-test
