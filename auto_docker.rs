@@ -2758,14 +2758,14 @@ impl Planner {
             let mut candidate = start;
             loop {
                 let block_ok = (0..count).all(|offset| {
-                    u16::try_from(offset)
+                    <u16 as std::convert::TryFrom<usize>>::try_from(offset)
                         .ok()
                         .and_then(|off| candidate.checked_add(off))
                         .map_or(false, |p| !used_ports.contains(&p) && PortAudit::is_port_available(p))
                 });
                 if block_ok {
                     for offset in 0..count {
-                        if let Some(p) = u16::try_from(offset).ok().and_then(|off| candidate.checked_add(off)) {
+                        if let Some(p) = <u16 as std::convert::TryFrom<usize>>::try_from(offset).ok().and_then(|off| candidate.checked_add(off)) {
                             used_ports.insert(p);
                         }
                     }
