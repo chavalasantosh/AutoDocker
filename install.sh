@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-BASE_URL="${AUTODOCKER_BASE_URL:-https://github.com/chavalasantosh/AutoDocker/releases/latest/download}"
+BASE_URL="${AUTODOCKER_BASE_URL:-https://github.com/chavalasantosh/AutoInfra/releases/latest/download}"
 BASE_URL="${BASE_URL%/}"
 
 OS="$(uname -s)"

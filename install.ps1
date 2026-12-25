@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $BaseUrl = if ($env:AUTODOCKER_BASE_URL) {
     $env:AUTODOCKER_BASE_URL.TrimEnd('/')
 } else {
-    "https://github.com/chavalasantosh/AutoDocker/releases/latest/download"
+    "https://github.com/chavalasantosh/AutoInfra/releases/latest/download"
 }
 
 $BinName = "autoinfra-windows-x86_64.exe"
