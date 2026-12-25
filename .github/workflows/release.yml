@@ -78,6 +78,8 @@ jobs:
         run: |
           mkdir -p release_artifacts
           cp auto_docker.py release_artifacts/auto_docker.py
+          cp install.sh release_artifacts/install.sh
+          cp install.ps1 release_artifacts/install.ps1
           cp dist/* release_artifacts/
           find native_bins -type f -exec cp {} release_artifacts/ \;
           cd release_artifacts
