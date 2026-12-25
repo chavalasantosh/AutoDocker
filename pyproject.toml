@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "autodocker"
+name = "autoinfra"
 version = "3.0.0rc10.1"
-description = "Auto Docker: Autonomous, zero-dependency container infrastructure generator and deployment orchestrator"
+description = "AutoInfra: Autonomous, zero-dependency container, Kubernetes, Helm, and CI/CD infrastructure generator and orchestrator"
 readme = "README.md"
 authors = [{ name = "Chavala Santosh", email = "santoshysc@gmail.com" }]
 license = { text = "Apache-2.0" }
@@ -23,5 +23,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
+autoinfra = "auto_docker:main"
+auto-infra = "auto_docker:main"
 auto-docker = "auto_docker:main"
 autodocker = "auto_docker:main"

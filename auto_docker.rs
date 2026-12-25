@@ -3621,7 +3621,7 @@ impl Renderer {
             .as_secs();
 
         format!(
-            "{{\n  \"generator\": \"Auto Docker\",\n  \"version\": \"{}\",\n  \"created_at_epoch\": {},\n  \"entrypoint\": \"{}\",\n  \"mode\": \"{}\",\n  \"execution_kind\": \"{}\",\n  \"inferred_packages\": [{}]\n}}\n",
+            "{{\n  \"generator\": \"AutoInfra\",\n  \"version\": \"{}\",\n  \"created_at_epoch\": {},\n  \"entrypoint\": \"{}\",\n  \"mode\": \"{}\",\n  \"execution_kind\": \"{}\",\n  \"inferred_packages\": [{}]\n}}\n",
             VERSION,
             timestamp,
             plan.inspection.entry.rel_path,
@@ -3647,7 +3647,7 @@ impl Renderer {
             .to_string();
         let slug = if slug.is_empty() { "app".to_string() } else { slug };
         let mut out = format!(
-            "================================================================================\nAUTO DOCKER v{} DEPLOYMENT INSTRUCTIONS\n================================================================================\n\n1. Start stack:\n   docker compose -f .opsforge/compose.yaml up -d --build\n\n2. View logs:\n   docker compose -f .opsforge/compose.yaml logs -f\n\n3. Stop stack:\n   docker compose -f .opsforge/compose.yaml down\n\nVerification:\n   Entrypoint: {}\n   Execution: {}\n\nResource Tuning Guide (Where to Increase or Decrease):\n- Current Baseline : cpus={}, memory={}, replicas={}\n- Docker Compose   : .opsforge/compose.yaml -> services.app.deploy.resources.limits (cpus, memory) & deploy.replicas\n- Kubernetes       : .opsforge/k8s-deployment.yaml -> containers[0].resources (requests/limits) & spec.replicas\n- Helm Chart       : .opsforge/helm/{}/values.yaml -> resources (requests/limits) & replicaCount\n",
+            "================================================================================\nAUTOINFRA v{} DEPLOYMENT INSTRUCTIONS\n================================================================================\n\n1. Start stack:\n   docker compose -f .opsforge/compose.yaml up -d --build\n\n2. View logs:\n   docker compose -f .opsforge/compose.yaml logs -f\n\n3. Stop stack:\n   docker compose -f .opsforge/compose.yaml down\n\nVerification:\n   Entrypoint: {}\n   Execution: {}\n\nResource Tuning Guide (Where to Increase or Decrease):\n- Current Baseline : cpus={}, memory={}, replicas={}\n- Docker Compose   : .opsforge/compose.yaml -> services.app.deploy.resources.limits (cpus, memory) & deploy.replicas\n- Kubernetes       : .opsforge/k8s-deployment.yaml -> containers[0].resources (requests/limits) & spec.replicas\n- Helm Chart       : .opsforge/helm/{}/values.yaml -> resources (requests/limits) & replicaCount\n",
             VERSION,
             plan.inspection.entry.rel_path,
             plan.execution_kind.as_str(),

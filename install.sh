@@ -9,10 +9,10 @@ ARCH="$(uname -m)"
 
 case "${OS}:${ARCH}" in
   Linux:x86_64|Linux:amd64)
-    BIN_NAME="autodocker-linux-x86_64"
+    BIN_NAME="autoinfra-linux-x86_64"
     ;;
   Darwin:arm64|Darwin:aarch64)
-    BIN_NAME="autodocker-macos-arm64"
+    BIN_NAME="autoinfra-macos-arm64"
     ;;
   *)
     echo "Unsupported OS/architecture: ${OS}/${ARCH}" >&2
@@ -21,7 +21,7 @@ case "${OS}:${ARCH}" in
 esac
 
 INSTALL_DIR="${AUTODOCKER_INSTALL_DIR:-$HOME/.local/bin}"
-DEST_PATH="${INSTALL_DIR}/autodocker"
+DEST_PATH="${INSTALL_DIR}/autoinfra"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -52,9 +52,9 @@ chmod +x "${TMP_DIR}/${BIN_NAME}"
 mv "${TMP_DIR}/${BIN_NAME}" "$DEST_PATH"
 
 echo ""
-echo "Installed AutoDocker to: ${DEST_PATH}"
+echo "Installed AutoInfra to: ${DEST_PATH}"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *) echo "Add to PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
 esac
-echo "Run 'autodocker .' inside any project folder."
+echo "Run 'autoinfra .' inside any project folder."

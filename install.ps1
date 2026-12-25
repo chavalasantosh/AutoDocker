@@ -6,9 +6,9 @@ $BaseUrl = if ($env:AUTODOCKER_BASE_URL) {
     "https://github.com/chavalasantosh/AutoDocker/releases/latest/download"
 }
 
-$BinName = "autodocker-windows-x86_64.exe"
-$InstallDir = Join-Path $env:LOCALAPPDATA "AutoDocker\bin"
-$DestPath = Join-Path $InstallDir "autodocker.exe"
+$BinName = "autoinfra-windows-x86_64.exe"
+$InstallDir = Join-Path $env:LOCALAPPDATA "AutoInfra\bin"
+$DestPath = Join-Path $InstallDir "autoinfra.exe"
 $TmpDir = Join-Path $env:TEMP ("autodocker_install_" + [guid]::NewGuid().ToString("N"))
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -50,8 +50,8 @@ try {
     }
 
     Write-Host ""
-    Write-Host "Installed AutoDocker to: $DestPath"
-    Write-Host "Run 'autodocker .' inside any project folder."
+    Write-Host "Installed AutoInfra to: $DestPath"
+    Write-Host "Run 'autoinfra .' inside any project folder."
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TmpDir
 }

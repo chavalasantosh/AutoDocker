@@ -4056,7 +4056,7 @@ auto_docker_*.py
         if i.entry.path in {"opsforge.py", "auto_docker.py"} or i.entry.path.startswith(("opsforge_", "auto_docker_")):
             ignore += "!" + i.entry.path + "\n"
         notes = (
-            "Auto Docker 3.0 RC3 — local Docker environment\n"
+            "AutoInfra 3.0 — local Docker, Kubernetes, Helm & CI infrastructure\n"
             f"Entrypoint: {i.entry.path}\nMode: {plan.mode.value}\n"
             f"Framework: {i.entry.framework}\nExecution: {plan.execution_kind}\n"
             f"App command: {json.dumps(list(plan.command))}\n"
@@ -4216,7 +4216,7 @@ auto_docker_*.py
                 + yaml_dump({"services": gpu_services})
             )
         hashes = {name: hashlib.sha256(content.encode()).hexdigest() for name, content in sorted(data.items())}
-        data["manifest.json"] = json.dumps({"generator": "Auto Docker", "schema": 1,
+        data["manifest.json"] = json.dumps({"generator": "AutoInfra", "schema": 1,
                                                "version": VERSION, "files": hashes,
             "runtime": {"services": ["app", *plan.services],
                         "batch": plan.execution_kind == "batch",
@@ -5186,7 +5186,7 @@ class OutputManager:
             raise OpsError("Refusing symlinked output manifest.")
         try:
             parsed = json.loads(manifest.read_text(encoding="utf-8"))
-            if (not isinstance(parsed, dict) or parsed.get("generator") not in {"OpsForge", "Auto Docker"}
+            if (not isinstance(parsed, dict) or parsed.get("generator") not in {"OpsForge", "Auto Docker", "AutoInfra"}
                     or parsed.get("schema") != 1):
                 raise ValueError("Unrecognized manifest")
         except (OSError, ValueError, TypeError) as exc:
@@ -12537,8 +12537,8 @@ def self_test() -> bool:
         def test_brand_and_version(self):
             self.assertEqual(VERSION, "3.0.0-rc10.1")
             _, files = self.config()
-            self.assertEqual(json.loads(files["manifest.json"])["generator"], "Auto Docker")
-            self.assertIn("Auto Docker", files["INSTRUCTIONS.txt"])
+            self.assertEqual(json.loads(files["manifest.json"])["generator"], "AutoInfra")
+            self.assertIn("AutoInfra", files["INSTRUCTIONS.txt"])
 
         def test_old_manifest_remains_compatible(self):
             _, files = self.config()

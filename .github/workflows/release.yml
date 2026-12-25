@@ -18,13 +18,13 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target_name: autodocker-linux-x86_64
+            target_name: autoinfra-linux-x86_64
             ext: ""
           - os: macos-latest
-            target_name: autodocker-macos-arm64
+            target_name: autoinfra-macos-arm64
             ext: ""
           - os: windows-latest
-            target_name: autodocker-windows-x86_64
+            target_name: autoinfra-windows-x86_64
             ext: ".exe"
 
     steps:
@@ -90,7 +90,7 @@ jobs:
       - name: Upload Combined Beta/Release Bundle
         uses: actions/upload-artifact@v4
         with:
-          name: autodocker-release-bundle
+          name: autoinfra-release-bundle
           path: release_artifacts/
 
       - name: Create GitHub Release
