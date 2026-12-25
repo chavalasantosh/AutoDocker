@@ -1,11 +1,11 @@
-# Auto Docker 3.0 Universal Enterprise Engine — End-to-End Architectural Audit
+# AutoInfra 3.0 Universal Enterprise Engine — End-to-End Architectural Audit
 
 **Document Version**: `3.0.0-PROD-AUDIT`  
 **System Status**: Production-Ready / Zero External Dependencies  
 **Architectural Targets**: 
 - Python Core Engine: `auto_docker.py` (15,912 lines, standard library only)
 - Rust Monolithic Runtime: `auto_docker.rs` (6,566 lines, `std::*` only)
-**Repository**: `https://github.com/chavalasantosh/AutoDocker.git`  
+**Repository**: `https://github.com/chavalasantosh/AutoInfra.git`  
 **Active Git Branch**: `main`  
 **Audit Timestamp**: November 15, 2026
 
@@ -13,11 +13,11 @@
 
 ## 1. Executive Summary & Verified Test Baseline
 
-Auto Docker 3.0 is a zero-dependency, dual-core container infrastructure workbench designed for universal enterprise adoption. It bridges the gap between complete beginners (who require a frictionless, single-click "Google-like" deployment) and corporate platform engineers (who require multi-stage reproducible builds, zero-CVE security hardening, dynamic service meshes, and predictive resource budgeting).
+AutoInfra 3.0 is a zero-dependency, dual-core container infrastructure workbench designed for universal enterprise adoption. It bridges the gap between complete beginners (who require a frictionless, single-click "Google-like" deployment) and corporate platform engineers (who require multi-stage reproducible builds, zero-CVE security hardening, dynamic service meshes, and predictive resource budgeting).
 
 ```
 +-------------------------------------------------------------------------------+
-|                       AUTO DOCKER 3.0 ARCHITECTURE                           |
+|                       AUTOINFRA 3.0 ARCHITECTURE                           |
 +---------------------------------------+---------------------------------------+
 |             PYTHON ENGINE             |             RUST MONOLITH             |
 |            auto_docker.py             |            auto_docker.rs             |
@@ -57,7 +57,7 @@ Auto Docker 3.0 is a zero-dependency, dual-core container infrastructure workben
 ### Pillar 1: The "Google-like" 1-Container Beginner Principle
 * **Problem**: Beginners unfamiliar with Docker are overwhelmed when an automated tool detects an import like `mlflow` and spins up auxiliary background services (MLflow tracking servers, Redis caches, Ollama daemons) across multiple host ports (5000, 6379, 11434).
 * **Enterprise Solution**: 
-  - In SMART Mode (`SmartDecisionEngine`), Auto Docker defaults strictly to a **single clean standalone container (`app`)**:
+  - In SMART Mode (`SmartDecisionEngine`), AutoInfra defaults strictly to a **single clean standalone container (`app`)**:
     ```python
     effective_settings = settings or Settings(target, services_override=())
     ```
@@ -176,7 +176,7 @@ graph TD
 ```
 $ python auto_docker.py smart
 ================================================================================
-AUTO DOCKER — SMART: Project Understanding
+AUTOINFRA — SMART: Project Understanding
 ================================================================================
 Project Name          : customer-churn-model
 Project Location      : /workspace/churn
@@ -194,7 +194,7 @@ Evidence Assessment   : 8 CONFIRMED | 1 INFERRED | 0 UNKNOWN | 0 BLOCKED
 --------------------------------------------------------------------------------
 Press [ENTER] to Build and Launch Container:
 ```
-* **Result**: In 1 keypress, Auto Docker inspects the code, discovers Python 3.11 from `.python-version`, validates FastAPI, confirms port 8000 is open, creates a minimal slim container, builds, and starts the container with live health status.
+* **Result**: In 1 keypress, AutoInfra inspects the code, discovers Python 3.11 from `.python-version`, validates FastAPI, confirms port 8000 is open, creates a minimal slim container, builds, and starts the container with live health status.
 
 ---
 
@@ -203,7 +203,7 @@ Press [ENTER] to Build and Launch Container:
 ```
 $ python auto_docker.py console
 ================================================================================
-AUTO DOCKER 3.0 — Container Infrastructure Workbench
+AUTOINFRA 3.0 — Container Infrastructure Workbench
 ================================================================================
  [1] Workload Mode    : mlops (auto|base|mlops|llmops|genaiops)
  [2] Entrypoint File  : service.py
@@ -279,7 +279,7 @@ A comprehensive static and security audit identified and eliminated key edge-cas
 | **Compose Parsing Hardening [PY]** | Static YAML parser tripped by 4-space indentation, comments in quotes, flow lists | Indent strictly required 2 spaces; `#` in quotes cut off strings; flow lists `["80:80"]` missed | Dynamic indentation detection (2/4 spaces), `_strip_yaml_comment` quote preservation, flow list and long-form volume parser. |
 | **Digest Integrity [PY]** | Subfolder service Dockerfiles skipped by DeploymentDigest | Only checked root and fixed dockerfile names | Collects all `s.dockerfile` and service context paths into cryptographic digest. |
 | **Kubernetes Generation [PY/RS]** | Lack of native enterprise Kubernetes manifest output | Operators required manual YAML authoring for K8s clusters | Emits production `k8s-deployment.yaml` with nonroot security context, resource limits, HTTP health probes, and Service/Job specs via `k8s` command. |
-| **CI/CD Automation [PY/RS]** | Lack of automated CI pipeline generation | Developers lacked standard GitHub Actions workflow for container testing | Emits `.opsforge/github-ci.yml` with BuildKit caching and Auto Docker self-audit via `ci` command. |
+| **CI/CD Automation [PY/RS]** | Lack of automated CI pipeline generation | Developers lacked standard GitHub Actions workflow for container testing | Emits `.opsforge/github-ci.yml` with BuildKit caching and AutoInfra self-audit via `ci` command. |
 | **TCP Shutdown Grace [RS]** | Transient Windows socket aborts in mock HTTP probe | `read_to_string` error 10053 on abrupt TCP close | Added half-close write shutdown (`Shutdown::Write`) and graceful chunked read loop in `AppSmoke::probe_url`. |
 | **Universal Polyglot Runtimes [PY/RS]** | Tool restricted to Python-only projects | Legacy architecture only scanned `.py` files and AST | Added polyglot language detection & multi-stage Dockerfile generation for Node.js/TS, Go, Rust, Java/JVM, .NET/C#, and Static Web with nonroot users. |
 | **Polyglot Health & Environment [PY/RS]** | Non-Python containers crashing due to Python-based healthchecks | Healthcheck assumed `python` binary in runtime image | Implemented runtime-native checks: Node.js `net.createConnection`, Alpine `wget`, and tailored port probes. |
@@ -303,5 +303,5 @@ A comprehensive static and security audit identified and eliminated key edge-cas
 | **Compilation Integrity** | `rustc -D warnings` zero errors; Python 369 tests passed, Rust 128 tests passed | **VERIFIED** |
 | **Kubernetes & CI Parity** | Native K8s Deployment/Service/Job and GitHub Actions workflow generation | **VERIFIED** |
 
-**Final Assessment**: **AUTO DOCKER 3.0 IS FULLY HARDENED, UNIVERSALLY COMPATIBLE, AND PRODUCTION-READY FOR GLOBAL ENTERPRISE ADOPTION ACROSS ALL MAJOR RUNTIME ECOSYSTEMS.**
+**Final Assessment**: **AUTOINFRA 3.0 IS FULLY HARDENED, UNIVERSALLY COMPATIBLE, AND PRODUCTION-READY FOR GLOBAL ENTERPRISE ADOPTION ACROSS ALL MAJOR RUNTIME ECOSYSTEMS.**
 

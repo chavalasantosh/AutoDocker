@@ -1,4 +1,4 @@
-name: Auto Docker Production CI
+name: AutoInfra Production CI
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
 
       - name: Verify Single-File Executable Imports
         run: |
-          python -c "import auto_docker; print('Auto Docker Version:', auto_docker.VERSION)"
+          python -c "import auto_docker; print('AutoInfra Version:', auto_docker.VERSION)"
 
       - name: Lint for Critical Syntax & Undefined Names
         run: |
@@ -57,7 +57,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run Auto Docker 330-Test Regression Suite
+      - name: Run AutoInfra 330-Test Regression Suite
         run: |
           python auto_docker.py self-test
 

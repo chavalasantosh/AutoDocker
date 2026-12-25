@@ -1,4 +1,4 @@
-# Auto Docker 3.0 RC7 — Development Master Plan
+# AutoInfra 3.0 RC7 — Development Master Plan
 
 ## 1. Baseline Audit & Review Status
 

@@ -1,4 +1,4 @@
-# Auto Docker — New Teammate Quickstart & Guide
+# AutoInfra — New Teammate Quickstart & Guide
 
 > **Zero Docker knowledge required.**  
 > If you know how to write Python code, you can run and deploy everything on this team in under 60 seconds.
@@ -7,7 +7,7 @@
 
 ## 1. Welcome to the Team! 👋
 
-On this team, we use **Auto Docker** to package and run our applications and machine learning workloads.
+On this team, we use **AutoInfra** to package and run our applications and machine learning workloads.
 
 ### Why do we use it?
 - **No environment headaches**: You never have to spend hours debugging pip version conflicts or CUDA driver mismatches.
@@ -53,12 +53,12 @@ Then press **`[ENTER]`**!
 ### What happens behind the scenes?
 1. **Auto-Detects Your Code**: Finds your entrypoint (e.g. `app.py`, `main.py`, or `server.py`).
 2. **Audits Dependencies**: Inspects `requirements.txt` or `pyproject.toml` and includes any missing libraries.
-3. **Resolves Network Ports**: Automatically sets up safe local loopback ports (e.g. `http://localhost:8000`). If port 8000 is occupied by another program, Auto Docker automatically relocates to `8001` with zero conflict.
+3. **Resolves Network Ports**: Automatically sets up safe local loopback ports (e.g. `http://localhost:8000`). If port 8000 is occupied by another program, AutoInfra automatically relocates to `8001` with zero conflict.
 4. **Launches & Verifies**: Starts your application inside a clean container and prints your web address.
 
 ```text
 ================================================================================
-AUTO DOCKER — SMART: Project Understanding
+AUTOINFRA — SMART: Project Understanding
 ================================================================================
 Project Name     : incident-prediction-service
 Language         : Python / FastAPI application [CONFIRMED]
@@ -76,7 +76,7 @@ Next Steps:
 
 ## 4. Passing a Project Folder Directly 📂
 
-You can also point Auto Docker directly to any script or project folder:
+You can also point AutoInfra directly to any script or project folder:
 
 ```bash
 # Point directly to a Python script
@@ -86,7 +86,7 @@ python auto_docker.py my_app.py
 python auto_docker.py ../other-project/
 ```
 
-Auto Docker automatically recognizes the path and launches SMART Mode for that project!
+AutoInfra automatically recognizes the path and launches SMART Mode for that project!
 
 ---
 
@@ -116,7 +116,7 @@ Here is the daily cycle for our team:
 **Q: If the container stops, do I lose my work?**  
 **A: NO! Your files are 100% safe.**
 
-Auto Docker automatically links your project's data directories:
+AutoInfra automatically links your project's data directories:
 - `artifacts/` (evaluation graphs, training outputs)
 - `models/` (saved `.pkl`, `.pt`, `.onnx` model weights)
 - `data/` or `datasets/` (input datasets and tables)
@@ -148,14 +148,14 @@ Run:
 ```bash
 python auto_docker.py down
 ```
-Auto Docker safely stops all containers for your project and cleans up all temporary resources.
+AutoInfra safely stops all containers for your project and cleans up all temporary resources.
 
 ### Q3: How do I view logs if my code crashes?
 Run:
 ```bash
 python auto_docker.py logs
 ```
-Auto Docker displays real-time container output and pinpoints the exact line number of any Python exception.
+AutoInfra displays real-time container output and pinpoints the exact line number of any Python exception.
 
 ---
 

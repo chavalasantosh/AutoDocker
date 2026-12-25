@@ -1,4 +1,4 @@
-name: Auto Docker Live Container E2E
+name: AutoInfra Live Container E2E
 
 on:
   push:
@@ -136,6 +136,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run Auto Docker Live Acceptance Test
+      - name: Run AutoInfra Live Acceptance Test
         run: |
           python auto_docker.py live-test --yes

@@ -1,4 +1,4 @@
-# Auto Docker 3.0 RC10 — Test Report & Verification Evidence
+# AutoInfra 3.0 RC10 — Test Report & Verification Evidence
 
 **Date & Time**: 2026-11-10T23:15:00+05:30  
 **Application Version**: `3.0.0-rc10`  

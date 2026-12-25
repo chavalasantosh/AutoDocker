@@ -1,4 +1,4 @@
-name: Auto Docker Security Scan
+name: AutoInfra Security Scan
 
 on:
   push:

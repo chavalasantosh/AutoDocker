@@ -1,13 +1,13 @@
-# Auto Docker 3.0
+# AutoInfra 3.0
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-brightgreen.svg)](pyproject.toml)
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B%20%7C%20Zero%20Crates-orange.svg)](auto_docker.rs)
 [![Release](https://img.shields.io/badge/Release-3.0.0--rc10.1-orange.svg)](RELEASE_NOTES.md)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-success.svg)](requirements.txt)
-[![CI Matrix](https://img.shields.io/badge/CI%20Matrix-16%2F16%20Jobs%20Passing-brightgreen.svg)](https://github.com/chavalasantosh/AutoDocker/actions)
-[![Tests](https://img.shields.io/badge/Tests-354%20Passed%20(100%25)-brightgreen.svg)](TEST_REPORT.md)
-[![Security](https://img.shields.io/badge/Security-Bandit%20AST%20Passed-blue.svg)](https://github.com/chavalasantosh/AutoDocker/actions)
+[![CI Matrix](https://img.shields.io/badge/CI%20Matrix-16%2F16%20Jobs%20Passing-brightgreen.svg)](https://github.com/chavalasantosh/AutoInfra/actions)
+[![Tests](https://img.shields.io/badge/Tests-382%20Passed%20(100%25)-brightgreen.svg)](TEST_REPORT.md)
+[![Security](https://img.shields.io/badge/Security-Bandit%20AST%20Passed-blue.svg)](https://github.com/chavalasantosh/AutoInfra/actions)
 
 > **Autonomous, zero-dependency, resource-aware container infrastructure assistant and deployment orchestrator available as single-file Python (`auto_docker.py`) and single-file Rust (`auto_docker.rs`).**
 >
@@ -18,7 +18,7 @@
 ## Table of Contents
 
 - [Overview](#overview)
-- [Why Auto Docker? (The Differentiation)](#why-auto-docker-the-differentiation)
+- [Why AutoInfra? (The Differentiation)](#why-autoinfra-the-differentiation)
 - [Dual-Engine Architecture (Python & Rust)](#dual-engine-architecture-python--rust)
 - [Key Features](#key-features)
 - [Core Architecture & Deep-Dives](#core-architecture--deep-dives)
@@ -47,17 +47,17 @@
 
 ## Overview
 
-**Auto Docker** transforms any Python, Machine Learning, GenAI, or multi-service codebase into hardened, reproducible Docker and Docker Compose environments in seconds.
+**AutoInfra** transforms any Python, Machine Learning, GenAI, or multi-service codebase into hardened, reproducible Docker and Docker Compose environments in seconds.
 
 It operates under four strict engineering commitments:
-1. **Zero External Dependencies**: Operates 100% out-of-the-box using the standard Python 3.10+ library. No `pip install` required for Auto Docker itself.
+1. **Zero External Dependencies**: Operates 100% out-of-the-box using the standard Python 3.10+ library. No `pip install` required for AutoInfra itself.
 2. **Predictive Resource Safety**: Checks actual Docker Engine disk space before building, predicting image layer expansion to prevent catastrophic `no space left on device` crashes.
 3. **Non-Destructive Guarantee**: Generates all files strictly in `.opsforge/`. Never touches, mutates, or overwrites your root files or existing Compose configurations without confirmation.
 4. **Honest, Explainable Automation**: Replaces black-box guessing with evidence-based verdicts (`CONFIRMED`, `INFERRED`, `WARNING`, `BLOCKED`, `UNKNOWN`).
 
 ```mermaid
 flowchart LR
-    A["Your Codebase\n(Python, ML, Web, CLI)"] --> B["Auto Docker\n(Single-file Python 3.10+)"]
+    A["Your Codebase\n(Python, ML, Web, CLI)"] --> B["AutoInfra\n(Single-file Python 3.10+)"]
     B --> C["Resource Preflight\n(Docker Daemon Disk & Budget)"]
     B --> D["Dependency AST Intelligence\n(Required vs Optional Imports)"]
     B --> E["Accelerator Policy\n(Hardware vs Docker GPU Runtime)"]
@@ -67,11 +67,27 @@ flowchart LR
 
 ---
 
-## Why Auto Docker? (The Differentiation)
+## Quick Install (One-Line)
+
+```powershell
+# Windows (PowerShell)
+irm https://github.com/chavalasantosh/AutoInfra/releases/latest/download/install.ps1 | iex
+autoinfra .
+```
+
+```bash
+# macOS / Linux
+curl -fsSL https://github.com/chavalasantosh/AutoInfra/releases/latest/download/install.sh | sh
+autoinfra .
+```
+
+---
+
+## Why AutoInfra? (The Differentiation)
 
 Existing tools like `docker init` or Cloud Native Buildpacks generate container definitions or build images. However, when moving from trivial hello-world apps to real-world machine learning, data science, or enterprise codebases, developers encounter critical pain points:
 
-| Challenge | Standard Tools (`docker init`, Buildpacks) | Auto Docker 3.0 |
+| Challenge | Standard Tools (`docker init`, Buildpacks) | AutoInfra 3.0 |
 | :--- | :--- | :--- |
 | **Disk Exhaustion Mid-Build** | Blindly pulls and extracts layers until host storage is exhausted (`no space left on device`). | **Resource Budget Engine**: Computes lower/upper layer expansion boundaries against actual Docker storage before running `docker build`. |
 | **Heavy Optional ML Imports** | Bundles every imported module into the container image, inflating images by multiple gigabytes. | **AST Segregation**: Separates top-level required imports from guarded optional libraries (`try...except`, dynamic functions). |
@@ -85,11 +101,11 @@ Existing tools like `docker init` or Cloud Native Buildpacks generate container 
 
 ## Dual-Engine Architecture (Python & Rust)
 
-Auto Docker provides two interchangeable, 100% self-contained single-file implementations that share the identical containerization contract, resource budgeting logic, and generated artifacts.
+AutoInfra provides two interchangeable, 100% self-contained single-file implementations that share the identical containerization contract, resource budgeting logic, and generated artifacts.
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                               AUTO DOCKER DUAL ENGINE                                  │
+│                               AUTOINFRA DUAL ENGINE                                  │
 ├───────────────────────────────────────────┬────────────────────────────────────────────┤
 │ 🐍 Python Engine (auto_docker.py)         │ 🦀 Rust Engine (auto_docker.rs)            │
 ├───────────────────────────────────────────┼────────────────────────────────────────────┤
@@ -163,7 +179,7 @@ cargo build --release
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                              AUTO DOCKER CORE                               │
+│                              AUTOINFRA CORE                               │
 ├─────────────────┬─────────────────┬───────────────────┬─────────────────────┤
 │ Storage Probe   │ Dependency AST  │ Accelerator Policy│ Port & Lock Manager │
 │ & Budget Engine │ Intelligence    │ (CPU/GPU wheels)  │ (Conflict Guardian) │
@@ -191,23 +207,23 @@ When containerizing complex machine learning or data pipelines, Docker images of
 failed to extract layer ... no space left on device
 ```
 
-Auto Docker introduces a non-destructive **Resource Preflight**:
-1. **Actual Daemon Storage Probing (`DockerStorageProbe`)**: Rather than checking the project filesystem (which may be on a different drive or mount), Auto Docker queries `docker info --format {{.DockerRootDir}}` to identify the daemon storage path (e.g. `/var/lib/docker`), and probes its available space via `shutil.disk_usage`.
-2. **VM & Remote Isolation Handling**: When Docker runs inside an isolated virtual machine (such as Docker Desktop on macOS or Hyper-V/WSL2 on Windows) or over a remote SSH/TCP context, host path inspection is physically disconnected from daemon disk. Auto Docker honestly reports `UNKNOWN` rather than providing false confidence.
+AutoInfra introduces a non-destructive **Resource Preflight**:
+1. **Actual Daemon Storage Probing (`DockerStorageProbe`)**: Rather than checking the project filesystem (which may be on a different drive or mount), AutoInfra queries `docker info --format {{.DockerRootDir}}` to identify the daemon storage path (e.g. `/var/lib/docker`), and probes its available space via `shutil.disk_usage`.
+2. **VM & Remote Isolation Handling**: When Docker runs inside an isolated virtual machine (such as Docker Desktop on macOS or Hyper-V/WSL2 on Windows) or over a remote SSH/TCP context, host path inspection is physically disconnected from daemon disk. AutoInfra honestly reports `UNKNOWN` rather than providing false confidence.
 3. **Reclaimable Space Discovery**: Queries `docker system df` in read-only mode to report reclaimable build cache and dangling images without running destructive prune commands.
 4. **Estimated Storage Budget Ranges (`ResourceBudgetEstimator`)**: Analyzes the Python base image, wheels for declared and inferred dependencies, and intermediate build cache layers to compute a lower (`min_gib`) and upper (`max_gib`) bound with a mandatory 1.0 GiB safety reserve headroom.
 
 #### Storage Verdict Classifications
 - `SUFFICIENT`: Verified disk capacity exceeds estimated maximum build requirements with comfortable headroom.
 - `WARNING`: Headroom is tight (available storage is close to estimated requirements with $< 1.0$ GiB buffer).
-- `BLOCKED`: Available storage is strictly lower than the minimum estimated footprint. Auto Docker halts the build at preflight before expensive downloads or writes begin.
+- `BLOCKED`: Available storage is strictly lower than the minimum estimated footprint. AutoInfra halts the build at preflight before expensive downloads or writes begin.
 - `UNKNOWN`: Remote or isolated daemon storage; prints recommended minimum free space to check manually.
 
 ---
 
 ### 2. Dependency Intelligence 2.0
 
-Auto Docker's `DependencyAstVisitor` performs abstract syntax tree analysis directly on your Python entrypoints and local modules without importing or executing untrusted code:
+AutoInfra's `DependencyAstVisitor` performs abstract syntax tree analysis directly on your Python entrypoints and local modules without importing or executing untrusted code:
 
 - **Guarded vs. Unconditional Import Segregation**:
   - `REQUIRED_CANDIDATE`: Unconditional top-level imports that execute upon application startup (e.g. `import fastapi`, `import numpy`).
@@ -231,32 +247,32 @@ Auto Docker's `DependencyAstVisitor` performs abstract syntax tree analysis dire
 
 Installing machine learning frameworks often results in massive images due to embedded CUDA/CUDNN binaries (e.g., PyTorch with CUDA wheels can exceed 2.5 GiB).
 
-Auto Docker's `AcceleratorPolicy` implements a safe, platform-aware installation policy:
+AutoInfra's `AcceleratorPolicy` implements a safe, platform-aware installation policy:
 1. **Hardware vs. Docker Daemon Distinction**:
    - Queries `nvidia-smi` to detect physical GPU hardware.
    - Queries `docker info --format '{{json .Runtimes}}'` to determine whether Docker is configured with the `nvidia` container runtime.
-   - If physical GPU hardware exists but Docker lacks the NVIDIA runtime, Auto Docker flags this configuration honestly (`GPU detected on host, but Docker lacks 'nvidia' container runtime`).
+   - If physical GPU hardware exists but Docker lacks the NVIDIA runtime, AutoInfra flags this configuration honestly (`GPU detected on host, but Docker lacks 'nvidia' container runtime`).
 2. **Safe PyPI CPU Wheel Routing**:
-   - For CPU-only deployments using PyTorch, Auto Docker configures the official separate CPU wheel index:
+   - For CPU-only deployments using PyTorch, AutoInfra configures the official separate CPU wheel index:
      ```dockerfile
      RUN pip install --no-cache-dir torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
      ```
-   - **Security Guarantee**: Auto Docker strictly avoids `--extra-index-url`, preventing PyPI index confusion vulnerabilities where malicious packages on public repositories could take precedence over internal or hardware-specific wheels.
-3. **No Unsolicited Alterations**: If your application does not import accelerator-dependent packages, Auto Docker never introduces them.
+   - **Security Guarantee**: AutoInfra strictly avoids `--extra-index-url`, preventing PyPI index confusion vulnerabilities where malicious packages on public repositories could take precedence over internal or hardware-specific wheels.
+3. **No Unsolicited Alterations**: If your application does not import accelerator-dependent packages, AutoInfra never introduces them.
 
 ---
 
 ### 4. Conflict Guardian & Network Isolation
 
 - **Default Loopback Binding**: Every generated service binds strictly to `127.0.0.1` (e.g. `127.0.0.1:8000:8000`). This ensures local microservices, test databases, and admin dashboards are never unintentionally exposed to local networks or public interfaces.
-- **Port Conflict Relocation**: During preflight, `PortAudit` checks whether your designated host port is already occupied by another running application. If a conflict is detected, Auto Docker automatically relocates your container port to the next free port (e.g. `8001`), eliminating runtime `bind: address already in use` failures.
-- **Multi-Replica Expansion**: When running multiple replicas (`--replicas 3`), Auto Docker automatically maps a non-colliding port range (e.g. `127.0.0.1:8000-8002:8000`).
+- **Port Conflict Relocation**: During preflight, `PortAudit` checks whether your designated host port is already occupied by another running application. If a conflict is detected, AutoInfra automatically relocates your container port to the next free port (e.g. `8001`), eliminating runtime `bind: address already in use` failures.
+- **Multi-Replica Expansion**: When running multiple replicas (`--replicas 3`), AutoInfra automatically maps a non-colliding port range (e.g. `127.0.0.1:8000-8002:8000`).
 
 ---
 
 ### 5. Non-Destructive File Generation Contract
 
-Auto Docker strictly enforces an isolated workspace layout:
+AutoInfra strictly enforces an isolated workspace layout:
 
 ```text
 your_project/
@@ -271,19 +287,19 @@ your_project/
     └── INSTRUCTIONS.txt                 <-- Verification instructions & quick commands
 ```
 
-- **Zero Overwrite of Root Files**: Auto Docker **never** writes or overwrites a `Dockerfile` or `compose.yaml` in your project root.
-- **Automatic Versioned Backups**: Prior to modifying any existing `.opsforge/` deployment, Auto Docker archives the previous configuration into `.opsforge-backup-<timestamp>/`.
+- **Zero Overwrite of Root Files**: AutoInfra **never** writes or overwrites a `Dockerfile` or `compose.yaml` in your project root.
+- **Automatic Versioned Backups**: Prior to modifying any existing `.opsforge/` deployment, AutoInfra archives the previous configuration into `.opsforge-backup-<timestamp>/`.
 - **Instant Rollback**: If a new configuration does not behave as expected, rollback immediately with:
   ```bash
   python auto_docker.py recover /path/to/project --yes
   ```
-- **Existing Infrastructure Preservation**: If your project already has root `compose.yaml` or `Dockerfile` files, Auto Docker acts as a non-destructive validator and orchestrator, executing and verifying your stack without modifying your existing files.
+- **Existing Infrastructure Preservation**: If your project already has root `compose.yaml` or `Dockerfile` files, AutoInfra acts as a non-destructive validator and orchestrator, executing and verifying your stack without modifying your existing files.
 
 ---
 
 ### 6. Scoped Docker Resource Cleaner
 
-Auto Docker includes a built-in cleaner that manages containers, images, volumes, and networks created during test runs and development:
+AutoInfra includes a built-in cleaner that manages containers, images, volumes, and networks created during test runs and development:
 
 ```bash
 # Safe dry-run scan (read-only preview of resources)
@@ -300,7 +316,7 @@ python auto_docker.py clean --orphans --yes
 ```
 
 #### Cleaner Safety Rules
-1. **Never Runs `docker system prune`**: Unrestricted system prunes can wipe out unrelated databases, global caches, and other projects on your machine. Auto Docker only touches resources matching explicit ownership labels.
+1. **Never Runs `docker system prune`**: Unrestricted system prunes can wipe out unrelated databases, global caches, and other projects on your machine. AutoInfra only touches resources matching explicit ownership labels.
 2. **Volume Protection**: Named volumes are preserved by default (`--preserve-volumes`), preventing data loss in local databases or model checkpoint folders.
 3. **Ownership Tagging**: Distinguishes project-owned containers, test-tagged temporary resources, and unmanaged host infrastructure.
 
@@ -308,7 +324,7 @@ python auto_docker.py clean --orphans --yes
 
 ## Getting Started & Workflow Modes
 
-Auto Docker provides four tailored workflows depending on your use case and familiarity with containers:
+AutoInfra provides four tailored workflows depending on your use case and familiarity with containers:
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -327,17 +343,17 @@ Auto Docker provides four tailored workflows depending on your use case and fami
 
 Designed for teammates, students, and engineers who want to run code in a container without learning Docker commands.
 
-Run Auto Docker in your terminal:
+Run AutoInfra in your terminal:
 ```bash
 python auto_docker.py
 ```
 *(Or specify a folder or script directly: `python auto_docker.py /path/to/project` or `python auto_docker.py app.py`)*
 
 #### The SMART Experience:
-1. **Project Understanding**: Auto Docker scans your entrypoint, framework, dependencies, ports, storage, and Docker Engine status, rendering structured findings:
+1. **Project Understanding**: AutoInfra scans your entrypoint, framework, dependencies, ports, storage, and Docker Engine status, rendering structured findings:
    ```text
    ================================================================================
-   AUTO DOCKER — SMART: Project Understanding
+   AUTOINFRA — SMART: Project Understanding
    ================================================================================
    Project Name     : recommendation-api
    Language         : Python / FastAPI application [CONFIRMED]
@@ -428,7 +444,7 @@ python auto_docker.py clean --project /path/to/project --yes
 
 ## Workload Profiles & Multi-Service Stacks
 
-Auto Docker can provision and link auxiliary development microservices based on your application's workload profile:
+AutoInfra can provision and link auxiliary development microservices based on your application's workload profile:
 
 | Profile | Target Use Case | Auxiliary Microservices Included | Default Ports |
 | :--- | :--- | :--- | :--- |
@@ -439,7 +455,7 @@ Auto Docker can provision and link auxiliary development microservices based on 
 | `genaiops` | Full GenAI production stack with caching & observability | Application + **Ollama** + **Redis** + **Prometheus** + **Grafana** | App port, `11434`, `6379`, `9090`, `3000` |
 
 ### Persistent Volume Auto-Mounts
-For data science and ML workloads, Auto Docker scans for persistent data folders and automatically configures host volume mounts in `compose.yaml`:
+For data science and ML workloads, AutoInfra scans for persistent data folders and automatically configures host volume mounts in `compose.yaml`:
 
 ```yaml
 volumes:
@@ -513,7 +529,7 @@ Detected directory patterns include: `artifacts`, `models`, `runs`, `checkpoints
 python auto_docker.py /path/to/my_fastapi_app
 ```
 
-**Auto Docker Execution**:
+**AutoInfra Execution**:
 1. Recognizes FastAPI framework and selects port `8000`.
 2. Verifies `uvicorn` is present; flags an advisory if `uvicorn` was omitted from `requirements.txt`.
 3. Binds exclusively to `127.0.0.1:8000`. If port 8000 is occupied, automatically relocates to `8001`.
@@ -532,7 +548,7 @@ python auto_docker.py preview enterprise_automl_v3_2.py
 ```
 
 **What Happens**:
-1. **AST Scope Classification**: Auto Docker parses the file and discovers that `catboost`, `lightgbm`, `xgboost`, and `mlflow` are wrapped in `try...except ImportError` blocks. They are classified as `OPTIONAL_CANDIDATE` packages and omitted from the default base build, keeping the image footprint lightweight (~350 MB).
+1. **AST Scope Classification**: AutoInfra parses the file and discovers that `catboost`, `lightgbm`, `xgboost`, and `mlflow` are wrapped in `try...except ImportError` blocks. They are classified as `OPTIONAL_CANDIDATE` packages and omitted from the default base build, keeping the image footprint lightweight (~350 MB).
 2. **Resource Budget Engine**: If dependency inference is enabled to include all packages, the budget engine calculates:
    - Estimated build requires: **1.9 GiB – 3.3 GiB**.
    - Minimum required headroom buffer: **1.0 GiB**.
@@ -544,13 +560,13 @@ python auto_docker.py preview enterprise_automl_v3_2.py
                     (2.1 GiB free, < 1.0 GiB safety buffer).
    Recommendation : Build might exhaust disk if layers are not cached. Review heavy packages or free up space.
    ```
-4. **Halt on Insufficient Space**: If available storage drops to 1.5 GiB, Auto Docker returns `StorageVerdict.BLOCKED` and **halts deployment before running `docker build`**, preventing host disk exhaustion and layer extraction crashes.
+4. **Halt on Insufficient Space**: If available storage drops to 1.5 GiB, AutoInfra returns `StorageVerdict.BLOCKED` and **halts deployment before running `docker build`**, preventing host disk exhaustion and layer extraction crashes.
 
 ---
 
 ## Quality Release Gates & Tested Matrix
 
-Auto Docker is developed and tested against 14 automated release gates:
+AutoInfra is developed and tested against 14 automated release gates:
 
 | Gate | Area | Guarantee |
 | :---: | :--- | :--- |
@@ -571,7 +587,7 @@ Auto Docker is developed and tested against 14 automated release gates:
 
 ### Cross-Platform CI Matrix
 
-Auto Docker is verified across 16 parallel CI jobs on GitHub Actions on every commit:
+AutoInfra is verified across 16 parallel CI jobs on GitHub Actions on every commit:
 
 | Operating System | Python 3.10 | Python 3.11 | Python 3.12 | Python 3.13 |
 | :--- | :---: | :---: | :---: | :---: |
@@ -587,18 +603,18 @@ Additional security checks:
 
 ## Limitations & Honest Boundaries
 
-To ensure confidence in production environments, Auto Docker operates under clear, documented boundaries:
+To ensure confidence in production environments, AutoInfra operates under clear, documented boundaries:
 
-1. **Static AST Analysis Boundaries**: Auto Docker inspects imports statically. It cannot predict imports constructed via runtime string concatenation (e.g. `importlib.import_module("my_" + "package")`). Review your dependency manifest for dynamically loaded plugins.
-2. **Virtual Machine Storage Boundaries**: When Docker Engine runs inside an isolated virtual machine (such as Docker Desktop on macOS or Hyper-V/WSL2 on Windows) without host daemon socket access, host storage queries cannot reflect VM disk capacity. In these environments, Auto Docker reports storage as `[UNKNOWN]` and displays the recommended free space for manual verification.
-3. **No Automatic Database Deletion**: Auto Docker's resource cleaner will never delete or prune named Docker volumes without explicit operator flags. Your database data and model weights are preserved.
-4. **Local Infrastructure Focus**: Auto Docker is a local development and staging orchestration engine. It is not a replacement for Kubernetes or cloud orchestration tools like Terraform.
+1. **Static AST Analysis Boundaries**: AutoInfra inspects imports statically. It cannot predict imports constructed via runtime string concatenation (e.g. `importlib.import_module("my_" + "package")`). Review your dependency manifest for dynamically loaded plugins.
+2. **Virtual Machine Storage Boundaries**: When Docker Engine runs inside an isolated virtual machine (such as Docker Desktop on macOS or Hyper-V/WSL2 on Windows) without host daemon socket access, host storage queries cannot reflect VM disk capacity. In these environments, AutoInfra reports storage as `[UNKNOWN]` and displays the recommended free space for manual verification.
+3. **No Automatic Database Deletion**: AutoInfra's resource cleaner will never delete or prune named Docker volumes without explicit operator flags. Your database data and model weights are preserved.
+4. **Local Infrastructure Focus**: AutoInfra is a local development and staging orchestration engine. It is not a replacement for Kubernetes or cloud orchestration tools like Terraform.
 
 ---
 
 ## Development & Automated Testing
 
-Auto Docker includes a built-in regression suite containing **354 automated unit, integration, and platform tests**.
+AutoInfra includes a built-in regression suite containing **354 automated unit, integration, and platform tests**.
 
 To execute the test suite locally:
 
@@ -617,6 +633,6 @@ python -m unittest auto_docker.py
 
 ## License & Community
 
-Auto Docker is open-source software licensed under the **[Apache License, Version 2.0](LICENSE)**.
+AutoInfra is open-source software licensed under the **[Apache License, Version 2.0](LICENSE)**.
 
 Copyright 2026 Chavala Santosh.

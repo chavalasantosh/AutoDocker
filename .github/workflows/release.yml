@@ -1,4 +1,4 @@
-name: Auto Docker Release & Multi-OS Binaries
+name: AutoInfra Release & Multi-OS Binaries
 
 on:
   push:

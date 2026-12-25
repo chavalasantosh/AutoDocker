@@ -1,7 +1,7 @@
-# Auto Docker 3.0 RC10 — Release Notes
+# AutoInfra 3.0 RC10 — Release Notes
 
 ## Version Overview
-- **Release**: Auto Docker 3.0 RC10 (Resource-Aware Containerization Release)
+- **Release**: AutoInfra 3.0 RC10 (Resource-Aware Containerization Release)
 - **Architecture**: Single-file Python standard-library automation (`auto_docker.py`)
 - **Key Focus**: Predictive Docker storage budgeting, dependency intelligence with guarded import segregation, safe CPU/GPU accelerator policies, and pre-build disk exhaustion prevention.
 
@@ -37,19 +37,19 @@
 
 ---
 
-# Auto Docker 3.0 RC9 — Release Notes
+# AutoInfra 3.0 RC9 — Release Notes
 
 ## Version Overview
-- **Release**: Auto Docker 3.0 RC9 (Zero-Friction Teammate Onboarding Release)
+- **Release**: AutoInfra 3.0 RC9 (Zero-Friction Teammate Onboarding Release)
 - **Architecture**: Single-file Python standard-library automation (`auto_docker.py`)
-- **Key Focus**: Making Auto Docker 100% effortless, intuitive, and welcoming for **any teammate who has zero knowledge of Docker, containers, networks, or YAML**.
+- **Key Focus**: Making AutoInfra 100% effortless, intuitive, and welcoming for **any teammate who has zero knowledge of Docker, containers, networks, or YAML**.
 
 ---
 
 ## What's New in 3.0 RC9 (Zero-Friction Onboarding)
 
 ### 1. Direct-Path Command Line Dispatch
-- **No Subcommand Required**: Teammates can type `python auto_docker.py my_project` or `python auto_docker.py app.py` directly. Auto Docker automatically detects that the argument is a project path and routes straight into SMART Mode.
+- **No Subcommand Required**: Teammates can type `python auto_docker.py my_project` or `python auto_docker.py app.py` directly. AutoInfra automatically detects that the argument is a project path and routes straight into SMART Mode.
 - **Default SMART Mode**: Running `python auto_docker.py` with no arguments defaults to SMART Mode rather than the 13-item advanced workbench.
 
 ### 2. Interactive 60-Second Teammate Guide (`python auto_docker.py guide`)
@@ -61,21 +61,21 @@
 
 ### 3. Prerequisite Guardian & Setup Doctor (`python auto_docker.py doctor`)
 - Detects the teammate's host operating system (Windows, macOS, Linux) and provides tailored, 1-click step-by-step instructions to get Docker Desktop running.
-- Reassures teammates that Auto Docker can inspect and generate all configuration files offline even before Docker Desktop is launched.
+- Reassures teammates that AutoInfra can inspect and generate all configuration files offline even before Docker Desktop is launched.
 
 ### 4. Conflict Guardian (Automatic Port Relocation)
 - Automatically tests published host ports (e.g. 8000) for conflicts.
-- If a port is occupied by another local application, Auto Docker automatically relocates to the next free port (e.g. 8001) using `PortAudit.find_next_available`, eliminating `EADDRINUSE` crashes.
+- If a port is occupied by another local application, AutoInfra automatically relocates to the next free port (e.g. 8001) using `PortAudit.find_next_available`, eliminating `EADDRINUSE` crashes.
 
 ### 5. Dedicated `TEAM_ONBOARDING.md`
 - Added comprehensive zero-jargon quickstart documentation in the repository root for new team members.
 
 ---
 
-# Auto Docker 3.0 RC8 — Release Notes
+# AutoInfra 3.0 RC8 — Release Notes
 
 ## Version Overview
-- **Release**: Auto Docker 3.0 RC8 (SMART Mode Orchestration Release)
+- **Release**: AutoInfra 3.0 RC8 (SMART Mode Orchestration Release)
 - **Architecture**: Single-file Python standard-library automation (`auto_docker.py`)
 - **Key Focus**: Introducing **SMART Mode** — a unified, one-command intelligent deployment experience (`python auto_docker.py smart [path]`) that makes Docker deployment feel like launching an ordinary application, built on top of the proven RC7 inspection, dependency intelligence, preflight, and cleanup engines.
 
@@ -118,12 +118,12 @@
 
 ---
 
-# Auto Docker 3.0 RC6 / RC7 — Release Notes
+# AutoInfra 3.0 RC6 / RC7 — Release Notes
 
 ### 1. Intelligent Project Discovery (Milestone RC6-M1)
 - **High-Capacity Discovery**: Bypasses the 240-Python-file limit when existing Compose infrastructure is present. Evaluated successfully against repositories with over 1,000 Python files.
 - **Artifact Scoring & Hierarchy Detection**: Automatically detects and scores `Dockerfile`, `compose.yaml`, `docker-compose.yml`, `pyproject.toml`, `requirements.txt`, `uv.lock`, `package.json`, and Helm charts.
-- **Nested Path Root Suggestions**: When a nested directory (e.g., `dev_tools/` or `backend/src/utils/`) is selected, Auto Docker suggests the authoritative parent project root with explicit score evidence without silently redirecting the user's target.
+- **Nested Path Root Suggestions**: When a nested directory (e.g., `dev_tools/` or `backend/src/utils/`) is selected, AutoInfra suggests the authoritative parent project root with explicit score evidence without silently redirecting the user's target.
 - **Circular Symlink Immunity**: Tracks resolved directory realpaths to prevent recursion and stack overflow in complex repository structures.
 
 ### 2. Existing Infrastructure Analysis (Milestone RC6-M2)
@@ -231,7 +231,7 @@
   - **3 Purpose-Built Cleanup Modes**:
     1. `TEMPORARY_TEST`: Automates safe teardown of disposable test resources.
     2. `PROJECT`: Stops and removes resources belonging to a selected project upon explicit confirmation.
-    3. `ORPHAN`: Identifies and purges leftover resources from crashed or interrupted Auto Docker runs.
+    3. `ORPHAN`: Identifies and purges leftover resources from crashed or interrupted AutoInfra runs.
   - **Volume Protection by Default**: Preserves named volumes and application data by default (`preserve_volumes=True`). Destructive volume removal requires explicit opt-in (`--include-volumes`).
   - **Zero System Prune Guarantee**: Strict safety policy prevents unrestricted `docker system prune` or deletion of unowned/shared host resources.
   - **Multi-Stage Cleanup Execution**: Executes `compose down -v --remove-orphans -t 5` with multi-stage fallback (force-stop, `rm -f -v`, `network rm`, `rmi -f`).
@@ -256,7 +256,7 @@
   - Configures container volume mounts in `compose.yaml` (e.g. `../artifacts:/app/artifacts`) so that trained models, checkpoints, logs, and experiment runs persist across container restarts.
 
 ### 16. Scalability & Observability Orchestration (Pass 8)
-- **Container Scalability & Limits in Auto Docker**:
+- **Container Scalability & Limits in AutoInfra**:
   - **Horizontal Replicas**: Generates `deploy.replicas: <COUNT>` in `compose.yaml` under `services.app`.
   - **Resource Limits**: Generates `deploy.resources.limits.cpus: "<CPUS>"` and `deploy.resources.limits.memory: "<MEM>"` in `compose.yaml`.
   - **CLI Flags**: Added `--replicas <INT>` (1-64), `--cpus <STR>` (e.g. `1.5`, `2`), and `--memory <STR>` (e.g. `512M`, `2G`) with strict validation.
@@ -283,7 +283,7 @@
   - In `auto_docker.py clean`, explicitly probes host Docker availability via `DockerHostProbe.probe()`.
   - If Docker CLI is missing or Docker Engine is unreachable, prints an informative error to stderr and exits with exit code 2, eliminating false "0 resources to clean" reports on hosts without Docker.
 - **Port Range Multi-Replica Scaling**:
-  - When `plan.replicas > 1` (e.g. 3) and `plan.port` is specified, Auto Docker generates valid Docker Compose port range bindings: `127.0.0.1:{host}-{host + replicas - 1}:{container}` (e.g. `127.0.0.1:8000-8002:8000`).
+  - When `plan.replicas > 1` (e.g. 3) and `plan.port` is specified, AutoInfra generates valid Docker Compose port range bindings: `127.0.0.1:{host}-{host + replicas - 1}:{container}` (e.g. `127.0.0.1:8000-8002:8000`).
   - Resolves host port binding collision on `docker compose up`.
 - **Authoritative Compose Project Slug Resolution**:
   - Implemented `ResourceCleaner.get_project_identifiers(project_path)` resolving folder name, lowercase slug, and exact generated Compose stack names (`opsforge-{slug}-{fingerprint}`).

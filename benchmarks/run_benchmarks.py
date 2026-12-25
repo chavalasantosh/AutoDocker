@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Auto Docker RC11 — Public Acceptance Benchmark Suite.
+"""AutoInfra RC11 — Public Acceptance Benchmark Suite.
 
 Executes reproducible, real-world deployment acceptance scenarios comparing
-Auto Docker's intelligent inspection and safety gates against raw Docker workflows.
+AutoInfra's intelligent inspection and safety gates against raw Docker workflows.
 
 Standard library only. Zero third-party pip dependencies.
 """
@@ -71,8 +71,8 @@ class BenchmarkRunner:
 
     def run_all(self) -> bool:
         print("=" * 80)
-        print("AUTO DOCKER RC11 — PUBLIC ACCEPTANCE BENCHMARK SUITE")
-        print(f"Engine: Auto Docker v{auto_docker.VERSION} | Python: {sys.version.split()[0]} on {sys.platform}")
+        print("AUTOINFRA RC11 — PUBLIC ACCEPTANCE BENCHMARK SUITE")
+        print(f"Engine: AutoInfra v{auto_docker.VERSION} | Python: {sys.version.split()[0]} on {sys.platform}")
         print("=" * 80 + "\n")
 
         benchmarks = [
@@ -355,7 +355,7 @@ class BenchmarkRunner:
             backup_dir = root / ".opsforge-backup-20261110T120000Z"
             backup_dir.mkdir()
             (backup_dir / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
-            (backup_dir / "manifest.json").write_text('{"generator": "Auto Docker"}\n', encoding="utf-8")
+            (backup_dir / "manifest.json").write_text('{"generator": "AutoInfra"}\n', encoding="utf-8")
 
             findings = SmartRecoveryCoordinator.diagnose(root)
             has_backup_finding = any("Recoverable backup" in f for f in findings)
@@ -448,14 +448,14 @@ class BenchmarkRunner:
     def generate_report(self) -> Path:
         report_path = REPO_ROOT / "BENCHMARK_REPORT.md"
         lines = [
-            "# Auto Docker RC11 — Public Acceptance Benchmark Report",
+            "# AutoInfra RC11 — Public Acceptance Benchmark Report",
             "",
             f"> Generated automatically on {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}",
             f"> Version: `v{auto_docker.VERSION}` | Platform: `{sys.platform}` (Python `{sys.version.split()[0]}`)",
             "",
             "## 1. Executive Summary",
             "",
-            "The Auto Docker RC11 Acceptance Benchmark Suite evaluates real-world developer workloads across 6 critical operational vectors. Unlike simple Dockerfile templates, Auto Docker performs resource-aware, explainable containerization with proactive safety gates.",
+            "The AutoInfra RC11 Acceptance Benchmark Suite evaluates real-world developer workloads across 6 critical operational vectors. Unlike simple Dockerfile templates, AutoInfra performs resource-aware, explainable containerization with proactive safety gates.",
             "",
             "| Scenario | Description | Verdict | Latency (ms) | Exit Code | Operational Impact |",
             "| :--- | :--- | :---: | :---: | :---: | :--- |",
@@ -503,9 +503,9 @@ class BenchmarkRunner:
         lines.extend([
             "---",
             "",
-            "## 3. Comparison: Auto Docker vs. Standard Tooling",
+            "## 3. Comparison: AutoInfra vs. Standard Tooling",
             "",
-            "| Capability | Plain `docker init` | Cloud Native Buildpacks | Auto Docker 3.0 |",
+            "| Capability | Plain `docker init` | Cloud Native Buildpacks | AutoInfra 3.0 |",
             "| :--- | :---: | :---: | :---: |",
             "| **Standard Library Only (Zero Dependencies)** | N/A (Go binary) | N/A (CLI tools) | **Yes (Pure Python standard library)** |",
             "| **Interactive CLI Terminal Attachment** | No (Generates detached web) | No (Assumes server) | **Yes (Detects stdin/input and configures TTY)** |",

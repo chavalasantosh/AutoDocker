@@ -1,4 +1,4 @@
-name: Auto Docker Kubernetes & Helm Verification
+name: AutoInfra Kubernetes & Helm Verification
 
 on:
   push:
